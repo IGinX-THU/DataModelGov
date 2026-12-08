@@ -34,8 +34,10 @@ import java.util.stream.Stream;
  * 状态通道是 outputDir/status.json(每个记录步原子重写)——这两条不走引擎,
  * 因此Java侧运行中只读写文件;prepare/run/save/result/close 才需要引擎feval。
  *
- * AFO会话独占引擎(模型加载+GTESS库是进程级断言),因此每会话 startMatlab 专用引擎,
- * 会话close后关闭,不占用TC24的共享引擎池。
+ * 引擎生命周期(守护模式,engine.afo.daemon=true 默认):MATLAB 脱离服务常驻
+ * (shareEngine 命名共享+PID 文件),服务重启/升级后 connectMatlab 收养,
+ * DLL/函数/编译缓存不重付;会话终态断连保留守护,FAILED 废弃重建。
+ * daemon=false 回到旧行为(每会话专用引擎,close 即杀,不占用TC24的共享引擎池)。
  *
  * 目录体系与个性化建模一致:会话大文件(status/inbox/runtime/result/Excel)落
  * 项目工作目录 <workdir>/job/afo-sessions/<runId>,元数据落 projects/{pid}/afo/{runId}.json。
@@ -57,8 +59,22 @@ public class AfoService {
     @org.springframework.beans.factory.annotation.Value("${engine.afo.warm-engine:true}")
     private boolean warmEngineEnabled;
     private volatile MatlabEngine warmEngine;
+    /** 预热槽引擎所属项目:null=未绑定冷引擎(任意项目可取);非null=同项目可复用热引擎(DLL/函数已就位) */
+    private volatile String warmProjectId;
+    /** 常驻守护开关:默认 false——connectMatlab 按名收养在 R2019b 引擎拉起的共享会话上实测不可靠
+     *  (会话存活时仍连接失败,2026-11-23 两次复现),且冷启实测仅 10~15s,收益不抵脆弱性。
+     *  机制代码保留,升级 MATLAB 版本后可再评估启用。 */
+    @org.springframework.beans.factory.annotation.Value("${engine.afo.daemon:false}")
+    private boolean daemonEnabled;
+    /** 服务停止时守护处置:quit=随服务关闭(默认);keep=断连保留,下次启动收养热引擎 */
+    @org.springframework.beans.factory.annotation.Value("${engine.afo.stop-mode:quit}")
+    private String daemonStopMode;
     private final ExecutorService warmExecutor = Executors.newSingleThreadExecutor(
             r -> { Thread t = new Thread(r, "afo-warm-engine"); t.setDaemon(true); return t; });
+    /** 会话清单IGinX同步专用线程:upsert原在HTTP请求线程同步执行,IGinX会话掉线重连
+     *  (实测单次~10s)会直接拖住前端/afo/prepare请求;清单行允许弱实时,改异步。 */
+    private final ExecutorService indexExecutor = Executors.newSingleThreadExecutor(
+            r -> { Thread t = new Thread(r, "afo-index"); t.setDaemon(true); return t; });
 
     /** 增量数据 SSE 泵:200ms 扫描 stream 块,向订阅者推送增量(program-run SSE 同构)。 */
     private final List<LiveSub> liveSubs = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -135,12 +151,53 @@ public class AfoService {
         // 引擎预热(program-run 引擎池同款思路):AFO 会话独占引擎,启动期预启 1 台专属引擎,
         // prepare 直接取用(省 ~100s 冷启动);会话关闭后自动回填
         if (warmEngineEnabled) {
-            warmExecutor.submit(() -> startWarmEngine("预热"));
+            if (daemonEnabled) {
+                // 启动即收养/拉起常驻守护(后台执行,用户无感):首次 prepare 免冷启动
+                warmExecutor.submit(() -> {
+                    try {
+                        takeWarmEngine(null);
+                    } catch (Exception e) {
+                        log.warn("AFO 常驻守护预热失败(首次prepare将同步冷启): {}", e.getMessage());
+                    }
+                });
+            } else {
+                warmExecutor.submit(() -> startWarmEngine("预热"));
+            }
         }
         // 增量数据 SSE 泵(有订阅者才扫文件)
         livePump.scheduleWithFixedDelay(this::pumpLiveSafely, 200, 200, java.util.concurrent.TimeUnit.MILLISECONDS);
         // 状态通知 SSE 泵(1s指纹比对;准备期阶段迁移由此推送,前端不再依赖5s状态轮询)
         livePump.scheduleWithFixedDelay(this::pumpStatusSafely, 1000, 1000, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /** 服务停止:按 engine.afo.stop-mode 处置常驻守护(quit=随服务关闭,默认;keep=断连保留跨重启)。 */
+    @javax.annotation.PreDestroy
+    public void shutdownAfoDaemon() {
+        MatlabEngine eng = warmEngine;
+        warmEngine = null;
+        warmProjectId = null;
+        if (eng == null) {
+            if (!daemonEnabled) return;
+            String adoptName = readDaemonAdoptName();
+            if (adoptName == null) return;
+            try {
+                eng = MatlabEngine.connectMatlab(adoptName);
+            } catch (Exception e) {
+                return; // 守护不在(正常/已清理)
+            }
+        }
+        try {
+            if ("keep".equalsIgnoreCase(daemonStopMode)) {
+                eng.disconnect();
+                log.info("AFO 常驻守护保留(跨服务重启存活),下次启动自动收养");
+            } else {
+                eng.quit();
+                deleteDaemonPidFile();
+                log.info("AFO 常驻守护已随服务停止而关闭");
+            }
+        } catch (Exception e) {
+            log.warn("AFO 守护处置失败: {}", e.getMessage());
+        }
     }
 
     private void startWarmEngine() {
@@ -156,12 +213,67 @@ public class AfoService {
             com.tsinghua.matlab.MatlabNativeLibrary.prepare(null);
             long t0 = System.currentTimeMillis();
             MatlabEngine e = MatlabEngine.startMatlab();
+            bootstrapEngine(e, false);      // GBK字符集先就位:预装配经feval传中文路径依赖它
+            prewarmInstrumentedModel(e);    // 启动预装配:改装模型常驻内存,首场prepare免load免手术
             warmEngine = e;
             log.info("AFO专属MATLAB引擎{}完成(耗时 {} ms),prepare 将直接取用", label, System.currentTimeMillis() - t0);
         } catch (Throwable e) {
             warmEngine = null;
             log.warn("AFO专属MATLAB引擎{}失败(prepare 时将同步重试): {}", label, e.getMessage());
         }
+    }
+
+    /** 启动预装配:专属引擎里把上次项目的改装模型装好并常驻内存,首场prepare即享复用
+     *  (免load_system+免手术,实测这两项占稳态准备的~7-12s)。程序目录取上次会话落盘
+     *  的 run/afo-warm.properties;失败仅日志跳过(首场prepare走完整流程),不影响功能。 */
+    private void prewarmInstrumentedModel(MatlabEngine eng) {
+        try {
+            File pd = readWarmProgramDir();
+            if (pd == null || !new File(pd, "sht_afo_presurgery.m").isFile()) return;
+            // 启动时必须先应用补丁再预装配:补丁原在首次prepare才落盘,预热引擎会
+            // 读到工作目录里的旧版函数(实测:预装配连跑两轮旧版直至首场prepare)
+            TestbenchService.applyProgramPatches(pd.getParentFile());
+            long t0 = System.currentTimeMillis();
+            eng.feval(0, "addpath", pd.getAbsolutePath(), "-begin");
+            eng.feval(0, "eval", "rehash;");
+            eng.feval(0, "sht_afo_presurgery", pd.getAbsolutePath());
+            log.info("AFO 启动预装配完成(改装模型常驻内存,耗时 {} ms),首场prepare免load免手术",
+                    System.currentTimeMillis() - t0);
+        } catch (Throwable t) {
+            log.warn("AFO 启动预装配跳过(首场prepare走完整流程): {}", t.getMessage());
+        }
+    }
+
+    /** 记录最近一次AFO准备的程序目录(run/afo-warm.properties):服务重启后启动预装配按此定位。 */
+    private void persistWarmProgramDir(File progCopy) {
+        try {
+            File dir = new File("run");
+            if (!dir.exists() && !dir.mkdirs()) return;
+            java.nio.file.Files.write(new File(dir, "afo-warm.properties").toPath(),
+                    ("programDir=" + progCopy.getAbsolutePath() + "\n")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            log.warn("AFO预装配目录记录失败(不影响功能): {}", e.getMessage());
+        }
+    }
+
+    private File readWarmProgramDir() {
+        File f = new File("run", "afo-warm.properties");
+        if (!f.isFile()) return null;
+        try {
+            String txt = new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            for (String line : txt.split("\n")) {
+                line = line.trim();
+                if (line.startsWith("programDir=")) {
+                    File pd = new File(line.substring("programDir=".length()).trim());
+                    if (pd.isDirectory()) return pd;
+                }
+            }
+        } catch (Exception ignore) {
+            // 读失败按无记录处理:预热引擎不带模型,首场prepare走完整流程
+        }
+        return null;
     }
 
     /** AFO 专属引擎数(预热待命 + 会话独占),这两类都不进共享池,供工作台状态聚合读取。 */
@@ -172,17 +284,182 @@ public class AfoService {
         return n;
     }
 
-    /** 取预热引擎;未就绪时同步冷启兜底(prepare 不因此失败两次)。 */
-    private synchronized MatlabEngine takeWarmEngine() throws Exception {
+    /** 取预热引擎:同项目热引擎直取(DLL/已解析函数常驻,免每会话重付);跨项目关闭换冷启。 */
+    private synchronized MatlabEngine takeWarmEngine(String projectId) throws Exception {
+        // 原生库路径注入必须先于任何 MatlabEngine 类引用:类初始化会触发 nativemvm 加载,
+        // 路径未注入时 <clinit> 抛 UnsatisfiedLinkError 并永久污染该类(全通道 NoClassDefFoundError)
+        com.tsinghua.matlab.MatlabNativeLibrary.prepare(null);
         MatlabEngine e = warmEngine;
-        warmEngine = null;
-        if (e != null) {
-            log.info("AFO prepare 取用预热引擎");
+        if (e != null && (warmProjectId == null || warmProjectId.equals(projectId))) {
+            warmEngine = null;
+            String bound = warmProjectId;
+            warmProjectId = null;
+            log.info(bound == null ? "AFO prepare 取用预热引擎"
+                    : "AFO prepare 复用同项目热引擎(DLL/函数已就位,免冷启动与重解析)");
             return e;
         }
-        log.warn("AFO 预热引擎不可用,同步冷启动MATLAB(较慢)");
+        if (e != null) {
+            // 槽内引擎属于其他项目:进程级状态(模型/DLL/路径)不跨项目混用,关闭后冷启
+            log.info("AFO 预热引擎属于其他项目({}),关闭后冷启动", warmProjectId);
+            closeEngineRaw(e);
+            e = null;
+        }
+        // 常驻守护收养:按 PID 文件中的共享名连接存活守护(跨服务重启/升级存活,DLL/函数/编译缓存保留);15s超时防挂起
+        if (daemonEnabled) {
+            String adoptName = readDaemonAdoptName();
+            if (adoptName != null) {
+                try {
+                    long t = System.currentTimeMillis();
+                    MatlabEngine eng = awaitFuture(MatlabEngine.connectMatlabAsync(adoptName), 15000,
+                            "收养常驻守护 " + adoptName);
+                    log.info("AFO prepare 收养常驻共享MATLAB守护 {}(耗时 {} ms,DLL/函数/编译缓存保留)", adoptName, System.currentTimeMillis() - t);
+                    bootstrapEngine(eng, true);
+                    return eng;
+                } catch (Exception ex) {
+                    log.warn("常驻守护收养失败({}),清理遗留守护后冷启动", ex.getMessage());
+                    killStaleDaemon();
+                }
+            } else {
+                log.info("无存活守护可收养(服务重启后首次属正常),清理遗留后冷启动注册新守护");
+                killStaleDaemon();
+            }
+        }
+        log.info("预热槽为空,冷启动守护MATLAB并注册共享会话");
         com.tsinghua.matlab.MatlabNativeLibrary.prepare(null);
-        return MatlabEngine.startMatlab();
+        // 冷启带看门狗(180s)与一次重试:MATLAB 进程秒退时 startMatlab 会无限等待,
+        // 必须超时失败并给出可行动提示,否则 prepare 线程永久挂起、日志与 SSE 全部静默
+        MatlabEngine eng = null;
+        Exception last = null;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                long t = System.currentTimeMillis();
+                eng = awaitFuture(MatlabEngine.startMatlabAsync(), 180000, "冷启动MATLAB(第" + attempt + "次)");
+                log.info("MATLAB 冷启完成,耗时 {} ms(第{}次尝试)", System.currentTimeMillis() - t, attempt);
+                break;
+            } catch (Exception ex) {
+                last = ex;
+                eng = null;
+                log.warn("MATLAB 冷启失败(第{}次): {}", attempt, ex.getMessage());
+            }
+        }
+        if (eng == null) {
+            throw new java.io.IOException("MATLAB 引擎启动失败(已重试2次): "
+                    + (last == null ? "未知" : last.getMessage())
+                    + "。请手动打开 MATLAB 桌面客户端验证能否正常启动——秒退/无响应多为偏好损坏"
+                    + "(%APPDATA%\\MathWorks\\MATLAB\\R2019b 改名重建)或 license 问题;修复后重试。");
+        }
+        bootstrapEngine(eng, false);
+        return eng;
+    }
+
+    /** Future 看门狗:限时等待,超时取消并抛出(防 startMatlab/connectMatlab 无限挂起)。 */
+    private static <T> T awaitFuture(java.util.concurrent.Future<T> f, long timeoutMs, String what) throws Exception {
+        try {
+            return f.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException te) {
+            f.cancel(true);
+            throw new java.util.concurrent.TimeoutException(what + " 超时(" + timeoutMs + " ms)");
+        }
+    }
+
+    /** 引擎bootstrap:GBK字符集 + 无名共享(自动唯一名,杜绝孤儿守护占用固定名的冲突) + PID/名字文件 + 会话复位。 */
+    private void bootstrapEngine(MatlabEngine eng, boolean resetSession) throws Exception {
+        eng.eval("feature('DefaultCharacterSet', 'GBK')");
+        if (daemonEnabled) {
+            eng.eval("matlab.engine.shareEngine");
+            eng.eval("nm = matlab.engine.engineName; pid = double(feature('getpid'));");
+            writeDaemonPidFile(eng);
+        }
+        if (resetSession) eng.eval("bdclose('all'); clear sht_afo_session; rehash;");
+    }
+
+    /** 守护PID文件(run/matlab-daemon-AFO.pid):两行 pid/name,供跨重启收养与 stop 脚本按PID精确清理。 */
+    private void writeDaemonPidFile(MatlabEngine eng) {
+        try {
+            Object nm = eng.getVariable("nm");
+            Object pid = eng.getVariable("pid");
+            File dir = new File("run");
+            if (!dir.exists() && !dir.mkdirs()) return;
+            String content = "pid=" + ((Number) pid).intValue() + "\nname=" + String.valueOf(nm);
+            java.nio.file.Files.write(daemonPidFile().toPath(),
+                    content.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        } catch (Exception e) {
+            log.warn("守护PID文件写入失败(不影响功能): {}", e.getMessage());
+        }
+    }
+
+    private File daemonPidFile() {
+        return new File("run", "matlab-daemon-AFO.pid");
+    }
+
+    private void deleteDaemonPidFile() {
+        try {
+            daemonPidFile().delete();
+        } catch (Exception ignore) { }
+    }
+
+    /** 从PID文件读取上次守护的共享会话名;不存在/损坏返回 null。 */
+    private String readDaemonAdoptName() {
+        File f = daemonPidFile();
+        if (!f.isFile()) return null;
+        try {
+            for (String l : new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII).trim().split("\\r?\\n")) {
+                if (l.startsWith("name=")) {
+                    String v = l.substring(5).trim();
+                    return v.isEmpty() ? null : v;
+                }
+            }
+        } catch (Exception ignore) { }
+        return null;
+    }
+
+    /** 清理遗留守护孤儿:按PID文件,进程名必须是MATLAB(防PID复用误杀其他进程)。 */
+    private void killStaleDaemon() {
+        File f = daemonPidFile();
+        if (!f.isFile()) return;
+        try {
+            String pid = null;
+            for (String l : new String(java.nio.file.Files.readAllBytes(f.toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII).trim().split("\\r?\\n")) {
+                if (l.startsWith("pid=")) { pid = l.substring(4).trim(); break; }
+            }
+            if (pid != null && !pid.isEmpty() && isMatlabProcess(pid)) {
+                log.warn("清理遗留守护孤儿进程 pid={}", pid);
+                killPid(pid);
+            }
+            f.delete();
+        } catch (Exception e) {
+            log.warn("遗留守护清理失败(忽略): {}", e.getMessage());
+        }
+    }
+
+    private static boolean isMatlabProcess(String pid) {
+        try {
+            boolean win = System.getProperty("os.name", "").toLowerCase().contains("win");
+            Process p = win
+                    ? new ProcessBuilder("tasklist", "/fi", "pid eq " + pid, "/fo", "csv").start()
+                    : new ProcessBuilder("/bin/sh", "-c", "ps -p " + pid + " -o comm=").start();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            try (java.io.InputStream in = p.getInputStream()) {
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            }
+            p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
+            String out = bos.toString(java.nio.charset.StandardCharsets.UTF_8.name()).toLowerCase();
+            return out.contains("matlab");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void killPid(String pid) throws Exception {
+        boolean win = System.getProperty("os.name", "").toLowerCase().contains("win");
+        Process p = win
+                ? new ProcessBuilder("taskkill", "/F", "/PID", pid).start()
+                : new ProcessBuilder("/bin/sh", "-c", "kill -9 " + pid).start();
+        p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     /* ---------- 程序源解析 ---------- */
@@ -195,7 +472,10 @@ public class AfoService {
      */
     private synchronized File ensureAfoSource(String projectId) throws IOException {
         File user = new File(workProgramsDir(projectId), "AFO_V_2");
-        if (new File(user, "sht_afo_config.m").isFile()) return user;
+        if (new File(user, "sht_afo_config.m").isFile()) {
+            applyAfoProgramPatches(projectId);
+            return user;
+        }
 
         // 配置的磁盘交付树(engine.r06.root)优先于内置资源
         File ext = deliveryProgramsDir();
@@ -248,7 +528,20 @@ public class AfoService {
                     + " 个文件);请确认部署包含 matlab/delivery 交付树");
         }
         log.info("AFO_V_2 解压完成: {} 个文件", extractedCount);
+        applyAfoProgramPatches(projectId);
         return extracted;
+    }
+
+    /** AFO 会话 Simulink 编译缓存跨会话复用:补丁资源把 CacheFolder 指到项目级共享目录
+     *  job/afo/_slCache,模型未变时 Simulink 命中缓存跳过重编译——桌面客户端同目录
+     *  反复运行的"快"正来自这份缓存复用。仅工作目录分支打补丁;ext/classes 直跑分支
+     *  不动源目录。 */
+    private void applyAfoProgramPatches(String projectId) {
+        try {
+            TestbenchService.applyProgramPatches(workProgramsDir(projectId));
+        } catch (Exception e) {
+            log.warn("AFO 程序补丁应用失败(按未补丁程序继续): {}", e.getMessage());
+        }
     }
 
     /** 项目工作目录下的程序源位置:<workdir>/programs;workdir缺失时回退元数据目录。 */
@@ -342,10 +635,22 @@ public class AfoService {
         }
         for (File f : candidates) {
             if (f.isFile()) {
-                return new com.fasterxml.jackson.databind.ObjectMapper().readValue(f, Map.class);
+                try {
+                    Map<String, Object> m = new com.fasterxml.jackson.databind.ObjectMapper().readValue(f, Map.class);
+                    m.put("ready", true);
+                    return m;
+                } catch (Exception ignore) {
+                    // 单个损坏文件跳过,继续尝试下一个候选
+                }
             }
         }
-        throw new IOException("通道字典尚未生成(会话准备完成后可用;历史运行从结果Channels读取)");
+        // 未就绪是预期状态(准备期 channels.json 尚未写出):返回软载荷而非抛错,
+        // 避免前端轮询与浏览器控制台出现 500 错误噪声;前端按 channels 缺失自行提示"重试中"
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ready", false);
+        out.put("channels", java.util.Collections.emptyList());
+        out.put("message", "通道字典尚未生成(会话准备完成后可用;历史运行从结果Channels读取)");
+        return out;
     }
 
     /**
@@ -836,12 +1141,10 @@ public class AfoService {
         try {
             File progCopy = ensureAfoSource(s.projectId);
             writeAdapter(s, progCopy);
-            MatlabEngine eng = takeWarmEngine();
-            // 冷启兜底会耗尽预热引擎(启动期预热失败/未就绪时走到这里):
-            // 准备期立即回填,保证下次 prepare 免冷启动,而不是等到会话结束
-            if (warmEngineEnabled && warmEngine == null) {
-                warmExecutor.submit(() -> startWarmEngine("回填"));
-            }
+            MatlabEngine eng = takeWarmEngine(s.projectId);
+            // 不在准备期回填:回填引擎与prepare抢CPU(实测stage2/3被拖慢2~5倍),且
+            // 会话结束引擎交换时本场热引擎转入预热槽、回填引擎会被直接杀掉(纯浪费)。
+            // 槽位兜底:失败路径closeEngine与非干净终态recycle各自回填。
             s.engine = eng;
             s.engineOwned = true;
             try {
@@ -850,11 +1153,33 @@ public class AfoService {
                 log.warn("AFO引擎字符集设置失败(沿用默认)", ce);
             }
             s.programDir = progCopy.getAbsolutePath();
-            s.message = "MATLAB已启动;准备运行副本(复制资产/校验身份/初始化模型)"; logLine("MATLAB引擎已启动,开始准备运行副本");
+            final long prepareT0 = System.currentTimeMillis();
+            s.message = "MATLAB已就绪;校验文件身份/初始化模型(气路与初态)中";
+            logLine("MATLAB引擎已就绪,开始准备运行副本(校验身份/气路/初态)");
+            // 厂商 prepare 无阶段回调:每5s读取MATLAB落盘的阶段标签(runtime/prepare-stage.txt,
+            // 每个阶段完成后写入)映射为界面文案+已进行时长,经SSE状态推送;文件缺失退回纯计时文案
+            final java.util.concurrent.ScheduledFuture<?>[] tick = new java.util.concurrent.ScheduledFuture[1];
+            tick[0] = livePump.scheduleWithFixedDelay(() -> {
+                try {
+                    String stage = "";
+                    try {
+                        File sf = new File(s.outputDir, "runtime" + File.separator + "prepare-stage.txt");
+                        if (sf.isFile()) {
+                            stage = new String(java.nio.file.Files.readAllBytes(sf.toPath()),
+                                    java.nio.charset.StandardCharsets.US_ASCII).trim();
+                        }
+                    } catch (Exception ignore) { }
+                    long sec = (System.currentTimeMillis() - prepareT0) / 1000;
+                    s.message = prepareStageLabel(stage) + "(已进行 " + sec + " s)";
+                } catch (Exception ignore) { }
+            }, 5, 5, java.util.concurrent.TimeUnit.SECONDS);
             // 引擎内调 session('prepare', cfg);适配器读JSON构造cfg
             feval(s, "prepare", progCopy.getAbsolutePath());
-            logLine("准备完成,等待开始运行"); s.phase = "READY";
+            tick[0].cancel(false);
+            logLine("模型初始化完成,耗时 " + (System.currentTimeMillis() - prepareT0) + " ms;准备完成,等待开始运行");
+            s.phase = "READY";
             s.message = "准备完成;可开始运行";
+            persistWarmProgramDir(progCopy); // 记录程序目录:下次服务启动预装配按此定位
             writeSessionIndex(s);
         } catch (Exception e) {
             log.error("AFO准备失败: {}", s.runId, e);
@@ -1084,7 +1409,7 @@ public class AfoService {
         }
         s.phase = "CLOSED";
         s.message = "会话已关闭";
-        closeEngine(s);
+        recycleOrCloseEngine(s);
         writeSessionIndex(s);
         synchronized (sessionLock) {
             if (session == s) session = null;
@@ -1297,7 +1622,7 @@ public class AfoService {
         m.append("fclose(fid);\n");
         m.append("r = 'ok';\n");
         m.append("end\n");
-        Files.write(new File(ad, "dmg_afo_task.m").toPath(), m.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(ad, "dmg_afo_task.m").toPath(), com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
     }
 
     /** 读取MATLAB侧错误报告(dmg_afo_task catch ME时写adapterDir/error-report.txt)。
@@ -1311,7 +1636,7 @@ public class AfoService {
         try {
             File f = new File(ad, "error-report.txt");
             if (!f.isFile()) return null;
-            String txt = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            String txt = com.tsinghua.matlab.MatlabCharset.read(f.toPath());
             StringBuilder sb = new StringBuilder();
             for (String line : txt.replace("\r", "").split("\n")) {
                 String t = line.trim();
@@ -1386,20 +1711,92 @@ public class AfoService {
         }
     }
 
+    /** prepare阶段文件标签(runtime/prepare-stage.txt,MATLAB每阶段完成后写入)→界面文案。
+     *  标签语义=已完成阶段,文案显示当前进行中的下一阶段;未知标签退回复制资产文案。 */
+    private static String prepareStageLabel(String stage) {
+        switch (stage) {
+            case "stage1":  return "准备Simulink运行环境中(冷启动较慢)";
+            case "stage1b": return "初始化气路与初态中";
+            case "stage2":
+            case "stage3a": return "装载模型中";
+            case "stage3":
+            case "stage4":  return "注入参数与模型手术中";
+            case "stage5":  return "身份留痕与结果登记中";
+            case "stage6":  return "收尾保存中";
+            default:        return "复制资产与身份校验中";
+        }
+    }
+
+    /** 失败路径引擎处置:引擎状态可疑,直接关闭并回填冷启(不复用)。 */
     private void closeEngine(AfoSession s) {
         MatlabEngine eng = s.engine;
         s.engine = null;
-        if (eng != null) {
-            try {
-                eng.close();
-            } catch (Exception e) {
-                log.warn("AFO引擎关闭失败", e);
+        if (daemonEnabled) {
+            // FAILED 废弃重建:终结守护进程并清除PID文件,下次 prepare 冷启全新引擎
+            if (eng != null) {
+                try {
+                    eng.quitAsync();
+                } catch (Exception e) {
+                    log.warn("守护终结失败(可能已自行退出)", e);
+                }
             }
+            deleteDaemonPidFile();
+        } else {
+            closeEngineRaw(eng);
         }
-        // 预热回填:会话结束后自动补 1 台专属引擎,下次 prepare 免冷启动
-        if (warmEngineEnabled && warmEngine == null) {
+        scheduleWarmRefill();
+    }
+
+    private static void closeEngineRaw(MatlabEngine eng) {
+        if (eng == null) return;
+        try {
+            eng.close();
+        } catch (Exception e) {
+            log.warn("AFO引擎关闭失败", e);
+        }
+    }
+
+    private void scheduleWarmRefill() {
+        if (warmEngineEnabled && !daemonEnabled && warmEngine == null) {
             warmExecutor.submit(() -> startWarmEngine("回填"));
         }
+    }
+
+    /**
+     * 会话终态后引擎处置:同项目复用优先。复位序列(兜底停上一场仿真、清会话persistent、
+     * 刷新函数缓存;改装模型特意保留在内存)后转入预热槽,DLL与已解析函数保留,下次
+     * 同项目prepare免重付冷启动/DLL加载/函数解析/load/手术四重成本。合同支持:prepare 断言
+     * 允许在 state='closed' 的会话上整体重建状态(sht_afo_session L10-17)。
+     * 仅用于干净终态(CLOSED/ENDED);FAILED 等可疑状态仍走 closeEngine 不复用。
+     */
+    private synchronized void recycleOrCloseEngine(AfoSession s) {
+        MatlabEngine eng = s.engine;
+        s.engine = null;
+        if (eng == null) return;
+        boolean clean = "CLOSED".equals(s.phase) || "ENDED".equals(s.phase);
+        if (clean) {
+            try {
+                // 复位只清会话persistent并兜底停仿真,不再bdclose——改装模型特意保留在内存,
+                // 下次同项目prepare带同版本手术戳直取复用(免load_system+免手术,准备耗时大头)
+                eng.feval(0, "eval", "try, set_param('Dll_Control_AFO_V8_5_R2019b',"
+                        + "'SimulationCommand','stop'); catch, end; "
+                        + "clear sht_afo_session; rehash;");
+            } catch (Exception e) {
+                log.warn("AFO引擎复位失败(继续复用): {}", e.getMessage());
+            }
+            // 引擎交换:保留本场热引擎(模型已加载/DLL已载/函数已解析),关闭槽内冷引擎。
+            // 修复:此前"槽占用则关热引擎"导致每场都在冷引擎上重付 DLL/解析/模型加载(时快时慢)
+            if (warmEngine != null && warmEngine != eng) {
+                log.info("AFO 引擎交换: 关闭槽内冷引擎,本场热引擎转入预热槽");
+                closeEngineRaw(warmEngine);
+            }
+            warmEngine = eng;
+            warmProjectId = s.projectId;
+            log.info("AFO引擎复用: 本场热引擎转入预热槽(项目{}),同项目下次prepare直取", s.projectId);
+            return;
+        }
+        closeEngineRaw(eng);
+        scheduleWarmRefill(); // 非干净终态:槽位已空,回填兜底(clean路径槽位由热引擎补满,无需回填)
     }
 
     private AfoSession requireSession(String projectId, String expectPhase) throws IOException {
@@ -1447,8 +1844,11 @@ public class AfoService {
         } catch (Exception e) {
             log.warn("AFO会话元数据写入失败", e);
         }
-        // 仿真记录清单(IginX)同步,失败仅告警
-        afoSessionService.upsertFromIndex(s.projectId, idx);
+        // 仿真记录清单(IginX)同步:改异步——同步点原在HTTP请求线程,IGinX会话掉线重连
+        // (实测单次~10s)会直接拖住前端/afo/prepare;文件元数据仍同步(会话检查依赖它)。
+        // owner在HTTP线程先捕获(idx),异步线程无安全上下文。
+        idx.put("owner", AuthUtil.getCurrentUsername());
+        indexExecutor.submit(() -> afoSessionService.upsertFromIndex(s.projectId, idx));
     }
 
     /* ---------- 工具 ---------- */

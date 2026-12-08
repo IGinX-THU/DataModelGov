@@ -55,9 +55,11 @@ public final class EngineModels {
         public static final String ST_STOP_REQUESTED = "STOP_REQUESTED";
         public static final String ST_STOPPED = "STOPPED";
 
-        /** 错误分类(图01-15/01-16):保存失败与数值失败分开呈现 */
+        /** 错误分类(图01-15/01-16):保存失败、环境失败与数值失败分开呈现 */
         public static final String ERR_SAVE = "SAVE_FAILED";
         public static final String ERR_NUMERIC = "NUMERIC_FAILED";
+        /** MATLAB/文件系统环境问题(原生库、目录权限、Excel占用/密码),重跑无效 */
+        public static final String ERR_ENV = "ENV_FAILED";
 
         private String id;
         private String projectId;
@@ -69,7 +71,7 @@ public final class EngineModels {
         private String runId;
         private String status;
         private String message;
-        /** 失败分类:SAVE_FAILED(交付文件写盘失败) | NUMERIC_FAILED(数值/收敛失败);空=未失败 */
+        /** 失败分类:SAVE_FAILED(写盘) | ENV_FAILED(MATLAB/文件系统环境) | NUMERIC_FAILED(数值/收敛);空=未失败 */
         private String errorKind;
         private String trainingFile;
         private String testFile;
@@ -128,6 +130,9 @@ public final class EngineModels {
         private Double regularizationStrength;
         /** A阶段确认凭据(B阶段必需) */
         private String confirmationFile;
+        /** 出错绕路后的实际工作目录(短路径);为空=用 taskWorkDir 默认路径。
+         *  仅当正常路径创建/写入失败(FS_PERMISSION/EXCEL_FILE)时由失败处理写入,后续执行沿用。 */
+        private String workDirOverride;
         /** F3结果目录(readResult用) */
         private String f3ResultDir;
         /** 程序返回的原始结果(键值),仅保存可序列化摘要 */

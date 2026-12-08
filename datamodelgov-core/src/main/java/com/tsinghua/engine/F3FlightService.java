@@ -227,7 +227,7 @@ public class F3FlightService {
         m.append("end\n");
         m.append(autoWindowsFn());
         m.append(matlabJsonableFn());
-        Files.write(new File(adapterDir, "dmg_f3_task.m").toPath(), m.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(adapterDir, "dmg_f3_task.m").toPath(), com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
     }
 
     private String matlabJsonableFn() {
@@ -340,7 +340,7 @@ public class F3FlightService {
         m.append("end\n");
         m.append(autoWindowsFn());
         m.append(matlabJsonableFnStatic());
-        Files.write(new File(adapterDir, "dmg_evolution_task.m").toPath(), m.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(adapterDir, "dmg_evolution_task.m").toPath(), com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
     }
 
     /** 独立 dmg_jsonable 定义(适配器目录自含;与 Tc24Service.matlabJsonableFn 同源)。 */
@@ -468,6 +468,11 @@ public class F3FlightService {
     }
 
     private void f3Exec(EngineModels.ModelingTask task, String action) {
+        f3Exec(task, action, false);
+    }
+
+    /** detourAttempted=true 表示已用过一次出错绕路(短路径),避免无限重试。 */
+    private void f3Exec(EngineModels.ModelingTask task, String action, boolean detourAttempted) {
         final String key = task.getId();
         String[] kd = kindDirs(task.getKind());
         String subDir = kd[0], taskFn = kd[1];
@@ -486,7 +491,15 @@ public class F3FlightService {
             if (adapterDir.exists()) {
                 deleteDirectory(adapterDir);
             }
-            if (!adapterDir.exists() && !adapterDir.mkdirs()) throw new IOException("无法创建F3适配器目录");
+            if (adapterDir.exists()) {
+                // 已带退避重试仍残留:多为文件被 Excel/MATLAB/杀软长期占用。报错带路径、残留项与处理建议。
+                File[] left = adapterDir.listFiles();
+                String remain = left == null ? "未知" : "残留" + left.length + "项,首项:" + (left.length > 0 ? left[0].getName() : "—");
+                throw new IOException("F3适配器旧目录删除失败(" + remain
+                        + ",已重试仍被占用):请确认该文件未被 Excel/MATLAB 打开、杀软未扫描该目录,或稍后重试;路径: "
+                        + adapterDir.getAbsolutePath());
+            }
+            if (!adapterDir.mkdirs()) throw new IOException(describeDirCreateFailure("F3适配器目录", adapterDir));
             File outputRoot = new File(workDir, subDir);
             File reportRoot = new File(workDir, subDir + "-report");
             if (!isConfirm && !isCheck) {
@@ -502,7 +515,7 @@ public class F3FlightService {
                     // run 若换了报告根就会报 F3:TF:Stale「数据、父模型、配置、源码或物理包已变化」。
                     // 因此两个根必须与 confirm 那次完全一致——直接取确认落盘的 configuration.json 为准。
                     reportRoot = readConfirmedReportRoot(outputRoot, new File(workDir, subDir + "-report"));
-                    if (!reportRoot.exists() && !reportRoot.mkdirs()) throw new IOException("无法创建F3报告目录");
+                    if (!reportRoot.exists() && !reportRoot.mkdirs()) throw new IOException(describeDirCreateFailure("F3报告目录", reportRoot));
                     // 上次 run 若被强杀/服务重启打断,MATLAB 的软锁 run_control/session.lock 会残留,
                     // 下次 run 直接报「该运行仍持有写入锁；不能并发恢复」。本进程内确认无活跃 runner 时
                     // 把锁与半途产物挪到 _stale_<时间戳>/(只移动不删除),让本次从干净状态重算。
@@ -516,8 +529,8 @@ public class F3FlightService {
                     outputRoot = new File(workDir, subDir + "-run-" + stamp);
                     reportRoot = new File(workDir, subDir + "-report-run-" + stamp);
                 } else {
-                    if (!outputRoot.exists() && !outputRoot.mkdirs()) throw new IOException("无法创建F3输出目录");
-                    if (!reportRoot.exists() && !reportRoot.mkdirs()) throw new IOException("无法创建F3报告目录");
+                    if (!outputRoot.exists() && !outputRoot.mkdirs()) throw new IOException(describeDirCreateFailure("F3输出目录", outputRoot));
+                    if (!reportRoot.exists() && !reportRoot.mkdirs()) throw new IOException(describeDirCreateFailure("F3报告目录", reportRoot));
                 }
             }
             if (isConfirm && !evo) {
@@ -708,16 +721,43 @@ public class F3FlightService {
             store.saveTask(tk);
         } catch (Exception e) {
             log.error("F3 {} 执行失败: {}", action, key, e);
+            String rawMsg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            String fullMsg = "F3" + (isConfirm ? "数据意图确认失败: " : "建模执行失败: ")
+                    + friendlyF3Error(rawMsg);
+            // 出错绕路:文件系统权限/占用或Excel写入类失败,首次发生时切短临时路径重试一次。
+            // 正常路径优先,只有真报错才绕;workDirOverride 让所有产物定位(本方法/前端/断言)一致。
+            boolean fsOrExcel = "FS_PERMISSION".equals(MatlabErrorDiagnostics.category(fullMsg))
+                    || "EXCEL_FILE".equals(MatlabErrorDiagnostics.category(fullMsg));
+            if (!detourAttempted && fsOrExcel) {
+                File alt = store.detourTaskWorkDir(task.getProjectId(), task.getId());
+                if (alt != null) {
+                    emitLog(key, "环境绕路:正常路径写入失败(" + msFirstLine(rawMsg)
+                            + "),已切换短临时工作目录重试一次: " + alt.getAbsolutePath());
+                    log.warn("F3 {} 环境绕路重试: task={} -> {}", action, key, alt);
+                    try {
+                        EngineModels.ModelingTask rt = store.getTask(task.getProjectId(), task.getId());
+                        if (rt != null) {
+                            rt.setStatus(isConfirm ? EngineModels.ModelingTask.ST_PREPARING
+                                    : EngineModels.ModelingTask.ST_RUNNING);
+                            rt.setMessage("环境绕路:改用短临时目录重试中");
+                            store.saveTask(rt);
+                        }
+                    } catch (IOException io) {
+                        log.warn("绕路状态写回失败(不影响重试)", io);
+                    }
+                    f3Exec(task, action, true);
+                    return;
+                }
+            }
             try {
                 EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), task.getId());
                 if (tk != null) {
                     tk.setStatus(isConfirm ? EngineModels.ModelingTask.ST_READY : EngineModels.ModelingTask.ST_FAILED);
                     if (!isConfirm) {
                         tk.setFinishedAt(System.currentTimeMillis());
-                        tk.setErrorKind(EngineModels.ModelingTask.ERR_NUMERIC);
+                        tk.setErrorKind(MatlabErrorDiagnostics.classify(fullMsg, EngineModels.ModelingTask.ERR_NUMERIC));
                     }
-                    tk.setMessage("F3" + (isConfirm ? "数据意图确认失败: " : "建模执行失败: ")
-                            + friendlyF3Error(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                    tk.setMessage(MatlabErrorDiagnostics.decorate(fullMsg));
                     store.saveTask(tk);
                 }
             } catch (IOException io) {
@@ -727,6 +767,13 @@ public class F3FlightService {
         } finally {
             running.remove(key + ":f3");
         }
+    }
+
+    /** 日志/提示只取第一行,避免整段堆栈刷屏。 */
+    private static String msFirstLine(String s) {
+        if (s == null) return "";
+        String one = s.replace('\r', ' ').replace('\n', ' ').trim();
+        return one.length() > 160 ? one.substring(0, 160) : one;
     }
 
     /** F-06自演化不确定性评估:走Start_Stage4_02_EvolutionTask的uq动作链
@@ -1500,14 +1547,44 @@ public class F3FlightService {
         return items == null || items.length == 0;
     }
 
-    /** MATLAB 的「工作表名称 'X' 不存在或不受支持」在无 Excel 服务时来自 xlsfinfo 回退失败
-     *  (见 XlsxDocPropsCompat),原样抛给用户完全看不懂;补一句可执行提示。 */
+    /** MATLAB 的「工作表名称 'X' 不存在或不受支持」有两类根因,原样抛给用户看不懂:
+     *  (a) 无 Excel 服务时 xlsfinfo 回退失败(缺 docProps,见 XlsxDocPropsCompat,已自动补齐);
+     *  (b) 传入的根本不是对应交付——尤其 flight 父模型误指向 results.xlsx(无 Model 表),
+     *      可执行交付应是同目录 model.xlsx。按缺失表名区分,给出可落地指引。 */
     private String friendlyF3Error(String msg) {
         if (msg != null && msg.contains("工作表名称") && msg.contains("不存在或不受支持")) {
+            if (msg.contains("'Model'") || msg.contains("Model")) {
+                return msg + "（flight 父模型必须是含 Model 工作表的模型交付 Excel;当前指向的文件很可能是"
+                        + " results.xlsx 结果表,请在「模型成果」里重新登记该任务的 model.xlsx 交付,或发起任务时"
+                        + "在「选择已有模型」中改选含 Model 表的模型;系统已尝试自动切换到同目录 model.xlsx）";
+            }
             return msg + "（本机 MATLAB 无法启动 Excel 服务,交付Excel缺少 docProps 元数据时按表名读取会失败;"
-                    + "已尝试自动补齐该元数据,若仍报此错请关闭残留的 EXCEL.EXE 进程后重试）";
+                    + "已尝试自动补齐该元数据,若仍报此错请确认所选Excel确含该工作表并关闭残留的 EXCEL.EXE 进程后重试）";
+        }
+        if (msg != null && msg.contains("目录路径过长")) {
+            return msg + "。请把项目「保存位置」改到浅层短路径(如 D:\\dmg),新建项目后重试;"
+                    + "Win7 单路径上限约 248 字符,中文与空格会按多字节折算,任务目录还需追加层级";
         }
         return msg;
+    }
+
+    /** mkdirs()返回false的诊断:Windows(尤其Win7)单路径上限260/安全248字符是最常见根因,
+     *  次要是父路径只读或被占用。把路径长度与落点写进错误,避免只报一句笼统失败。 */
+    private static String describeDirCreateFailure(String label, File dir) {
+        String path = dir == null ? "null" : dir.getAbsolutePath();
+        int len = path.length();
+        StringBuilder sb = new StringBuilder();
+        sb.append("无法创建").append(label).append(",路径(").append(len).append("字符): ").append(path);
+        if (len >= 240) {
+            sb.append(" —— 目录路径过长(Win7 单路径上限约248字符,中文按多字节折算),")
+                    .append("请新建项目并把「保存位置」设为浅层短路径(如 D:\\dmg)后重试");
+        } else {
+            File parent = dir == null ? null : dir.getParentFile();
+            sb.append(" —— 父路径不可写或被占用(只读/杀软锁定/磁盘权限),")
+                    .append("请检查父目录 ").append(parent == null ? "" : parent.getAbsolutePath())
+                    .append(" 的写权限并关闭占用程序后重试");
+        }
+        return sb.toString();
     }
 
     /** 传给 MATLAB 的 xlsx 一律走 docProps 补齐副本(见 XlsxDocPropsCompat):
@@ -1663,13 +1740,49 @@ public class F3FlightService {
         return s.length() > 32 ? s.substring(0, 32) : s;
     }
 
+    /** flight父工作簿合同归一(统一覆盖①②⑤各解析分支):瞬态与自演化(flight根)父模型都必须是
+     *  含Model工作表的F33模型交付(sht_f33_excel_delivery 'inspect'),而历史登记/自动解析常把
+     *  交付误指向 results.xlsx(结果Excel,无Model表,同目录model.xlsx才是可执行交付)。
+     *  这里在原解析结果之上做一次归一:无Model表且同目录有model.xlsx时自愈到后者,避免整个
+     *  flight父链(瞬态建模/自演化preview→run)把 results.xlsx 送进MATLAB报「Model 表不存在」。 */
+    private String resolveParentWorkbook(EngineModels.ModelingTask task) throws IOException {
+        String raw = resolveParentWorkbookRaw(task);
+        if (raw == null || raw.trim().isEmpty()) return raw;
+        boolean flightParent = "flight_transient".equals(task.getKind())
+                || ("evolution".equals(task.getKind()) && "flight".equalsIgnoreCase(task.getParentSource()));
+        if (!flightParent) return raw;
+        File f = new File(raw.replace('\\', '/'));
+        if (!f.isFile()) return raw;
+        File normalized = normalizeFlightParentWorkbook(f);
+        if (normalized != null && !normalized.getAbsolutePath().equals(f.getAbsolutePath())) {
+            log.info("F3 flight父工作簿自愈(原文件无Model表): task={} {} -> {}",
+                    task.getId(), f.getName(), normalized.getAbsolutePath());
+            return normalized.getAbsolutePath().replace('\\', '/');
+        }
+        return raw;
+    }
+
+    /** flight父合同归一:无Model表且同目录有合法model.xlsx时返回后者;否则原样返回。 */
+    private File normalizeFlightParentWorkbook(File f) {
+        if (f == null || !f.isFile()) return f;
+        if (isModelDeliveryWorkbook(f) && !hasEmbeddedManifestSheet(f)) return f;
+        File dir = f.getParentFile();
+        if (dir != null) {
+            File modelXlsx = new File(dir, "model.xlsx");
+            if (modelXlsx.isFile() && isModelDeliveryWorkbook(modelXlsx) && !hasEmbeddedManifestSheet(modelXlsx)) {
+                return modelXlsx;
+            }
+        }
+        return f;
+    }
+
     /**
      * 解析父工作簿,优先级:①登记值 ②用户在发起时「选择已有模型」指定的模型成果交付Excel
      * (parentModelId→模型清单deliveryFile,最直接的用户意图) ③项目内已完成F3任务的
      * 交付Excel(取最新)。MATLAB合同要求root.workbook必填单行文本,空串会被
      * "root.workbook为空或含换行"拒绝;找不到交付物时明确报错引导用户。
      */
-    private String resolveParentWorkbook(EngineModels.ModelingTask task) throws IOException {
+    private String resolveParentWorkbookRaw(EngineModels.ModelingTask task) throws IOException {
         boolean transientTask = "flight_transient".equals(task.getKind());
         // 自演化根来源=2p4试车模型时,sht_f3_current_contract('parent')按2p4参数化交付合同读取
         // (CorrectionSchedule/MeasurementBias表),F3/TC27模型交付会被readtable报"工作表不存在"
@@ -1697,8 +1810,37 @@ public class F3FlightService {
             }
             return task.getParentWorkbook().replace('\\', '/');
         }
+        // ①b 「选择已有模型」下拉中的项目文件库模型(value=lib:<文件库索引id>):
+        // 模型成果登记时交付Excel会同步入文件库,也可直接选库内手工上传的稳态模型交付
+        String libToken = task.getParentModelId();
+        if (libToken != null && libToken.startsWith("lib:")) {
+            try {
+                long libId = Long.parseLong(libToken.substring(4));
+                com.tsinghua.entity.FileLibraryEntity e = fileLibraryMetaService == null ? null
+                        : fileLibraryMetaService.queryById(libId);
+                if (e == null || e.getPath() == null) {
+                    throw new IllegalStateException("文件库模型条目不存在(id=" + libId + ")");
+                }
+                File f = new File(e.getPath());
+                if (!f.isFile()) throw new IllegalStateException("文件库模型文件不存在: " + e.getPath());
+                if (transientTask && !isModelDeliveryWorkbook(f)) {
+                    throw new IllegalStateException("所选文件库模型缺少Model工作表,不能作瞬态父模型: " + e.getName());
+                }
+                if (transientTask && hasEmbeddedManifestSheet(f)) {
+                    throw new IllegalStateException("所选文件库模型内嵌Manifest表,不能作瞬态父模型: " + e.getName());
+                }
+                if (evo2p4 && !is2p4DeliveryForRoute(f, evoRoute)) {
+                    throw new IllegalStateException("所选文件库模型不是" + evoRoute + "路线的2p4参数化交付: " + e.getName());
+                }
+                log.info("F3父工作簿取自文件库选择: task={} file={} -> {}", task.getId(), e.getName(), f.getAbsolutePath());
+                return f.getAbsolutePath().replace('\\', '/');
+            } catch (NumberFormatException ne) {
+                log.warn("F3文件库模型标识非法: {} -> 回退自动解析", libToken);
+            }
+        }
         // ②发起任务时指定的项目模型:模型成果清单按 projectId+modelId 定位,取其交付Excel
-        if (task.getParentModelId() != null && !task.getParentModelId().trim().isEmpty()) {
+        if (task.getParentModelId() != null && !task.getParentModelId().trim().isEmpty()
+                && !task.getParentModelId().startsWith("lib:")) {
             try {
                 EngineModelAssetEntity m = modelRecordService.queryByKey(task.getProjectId(), task.getParentModelId());
                 if (m != null && m.getDeliveryFile() != null && !m.getDeliveryFile().trim().isEmpty()) {
@@ -1816,14 +1958,25 @@ public class F3FlightService {
         // ⑤ 项目文件库(model类)兜底:新建项目尚无模型成果时,建项初始化的示例模型交付
         //    (示例-瞬态稳态载体模型.xlsx等,含Model工作表)可直接作瞬态父模型;优先"载体/稳态"类
         if (fallback == null && transientTask && fileLibraryMetaService != null) {
-            File libDefault = null;
-            for (com.tsinghua.entity.FileLibraryEntity e : fileLibraryMetaService.queryPage("model", null, null, 1, 50)) {
+            // 模型成果登记时交付Excel已同步入文件库(refId=模型id):优先于建项示例,
+            // 其次按登记时间取最新的兼容模型交付,避免按文件名排序误取旧示例。
+            com.tsinghua.entity.FileLibraryEntity best = null;
+            int bestRank = -1;
+            for (com.tsinghua.entity.FileLibraryEntity e : fileLibraryMetaService.queryPage("model", null, null, 1, 100)) {
+                if (e == null || e.getPath() == null) continue;
                 File f = new File(e.getPath());
                 if (!f.isFile() || !isModelDeliveryWorkbook(f) || hasEmbeddedManifestSheet(f)) continue;
-                if (libDefault == null) libDefault = f;
-                if (e.getKind() != null && e.getKind().contains("载体")) { libDefault = f; break; }
+                int rank = e.getRefId() != null && !e.getRefId().trim().isEmpty() ? 2
+                        : (e.getKind() != null && e.getKind().contains("载体") ? 1 : 0);
+                long stamp = e.getCreateTime() == null ? 0L : e.getCreateTime();
+                if (rank > bestRank || (rank == bestRank && best != null
+                        && stamp > (best.getCreateTime() == null ? 0L : best.getCreateTime()))) {
+                    best = e;
+                    bestRank = rank;
+                }
             }
-            if (libDefault != null) {
+            if (best != null) {
+                File libDefault = new File(best.getPath());
                 log.info("F3父工作簿取自项目文件库: task={} -> {}", task.getId(), libDefault.getAbsolutePath());
                 return libDefault.getAbsolutePath().replace('\\', '/');
             }
@@ -1834,9 +1987,17 @@ public class F3FlightService {
                         + "如TC24稳态辨识输出的2p4_deterministic_steady.xlsx);"
                         + "请先完成TC24稳态系数辨识,或在登记时指定参数化交付文件/改选其它根来源");
             }
+            // 文案按任务类型给出可落地的指引,避免瞬态用户按"先做稳态辨识"操作却仍失败:
+            // 稳态辨识产物是2p4参数化交付(无Model表),按合同不能作瞬态父模型(见本方法开头校验)。
+            String parentHint;
+            if (transientTask) {
+                parentHint = "过渡态建模的父模型必须是含Model工作表的稳态模型交付Excel(如steady_model.xlsx),"
+                        + "2p4参数化交付/稳态辨识产物不能作瞬态父模型;请在发起任务的「选择已有模型」中指定一个稳态模型交付";
+            } else {
+                parentHint = "请先完成上游建模任务(如稳态系数辨识)或在「选择已有模型」中指定模型后重试";
+            }
             throw new IllegalStateException("父工作簿不可用:未指定项目模型(可在发起任务的「选择已有模型」中指定),"
-                    + "也未登记工作簿路径,且项目内没有已交付的模型成果或已完成的稳态辨识/自演化任务;"
-                    + "请先完成上游建模任务(如稳态系数辨识)或指定模型后重试。");
+                    + "也未登记工作簿路径,且项目内没有可匹配的已交付模型成果;" + parentHint + "。");
         }
         log.info("F3父工作簿自动解析: task={} -> {}", task.getId(), fallback.getAbsolutePath());
         return fallback.getAbsolutePath().replace('\\', '/');
@@ -1968,7 +2129,14 @@ public class F3FlightService {
         }
     }
 
-    /** 递归删除目录 */
+    /**
+     * 递归删除目录。每个文件/目录都带短时退避重试:
+     * F3 每次执行前清空适配器目录,而刚结束的 confirm/run 会把 10~20MB 的结果 JSON
+     * (f3-*-result.json)写进同一目录,MATLAB 归还引擎后 OS 可能仍短暂持有句柄,
+     * 加上杀软/Windows 索引实时扫描,单次 delete 撞上窗口就失败,导致整批 run 中断。
+     * 这里对「只读」和「短暂占用」分别兜底,重试窗口约 1.3s,覆盖这类瞬时占用;
+     * 真被长期占用(Excel 打开等)仍会残留,由调用方的残留检查给出明确报错。
+     */
     private static void deleteDirectory(File directory) {
         if (directory == null || !directory.exists()) return;
         File[] files = directory.listFiles();
@@ -1976,11 +2144,31 @@ public class F3FlightService {
             for (File file : files) {
                 if (file.isDirectory()) {
                     deleteDirectory(file);
+                    deleteWithRetry(file); // 删空子目录本身(也可能被占用)
                 } else {
-                    file.delete();
+                    deleteWithRetry(file);
                 }
             }
         }
-        directory.delete();
+        deleteWithRetry(directory);
+    }
+
+    /** 删除单个文件/空目录:只读解锁 + 最多8次退避重试(累计约1.3s)。 */
+    private static void deleteWithRetry(File file) {
+        if (file == null || !file.exists()) return;
+        // 先解只读(Excel/MATLAB 以只读方式落的文件在 Windows 上 delete 会直接失败)
+        if (!file.canWrite()) file.setWritable(true);
+        for (int attempt = 0; attempt < 8 && file.exists(); attempt++) {
+            if (file.delete()) return;
+            // 删除失败常见两类:只读属性、句柄暂未释放。交替兜底。
+            if (!file.canWrite()) file.setWritable(true);
+            try {
+                Thread.sleep(80L * (attempt + 1)); // 80/160/.../640ms,退避覆盖占用窗口
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        // 重试耗尽仍失败:留给调用方的 exists() 残留检查去报错(带路径),这里不吞。
     }
 }

@@ -625,6 +625,36 @@ public class EngineWorkbenchController {
 
     /* ---------- 建模任务 ---------- */
 
+    /** 解析「选择已有模型」的取值:模型成果id,或 lib:&lt;文件库索引id&gt;。
+     *  模型成果登记时交付Excel已同步进项目文件库;库内文件在下拉中带 lib: 前缀,
+     *  这里统一还原为父模型视图,供TC27更新任务创建时做路线校验与数据预填。 */
+    private EngineModels.ModelAsset resolveParentModelAsset(String pid, String modelId) throws java.io.IOException {
+        if (modelId == null || modelId.trim().isEmpty()) return null;
+        if (modelId.startsWith("lib:")) {
+            try {
+                long libId = Long.parseLong(modelId.substring(4));
+                FileLibraryEntity e = fileLibraryMetaService.queryById(libId);
+                if (e == null || e.getPath() == null || !"model".equals(e.getCategory())) return null;
+                File f = new File(e.getPath());
+                if (!f.isFile()) return null;
+                EngineModels.ModelAsset m = new EngineModels.ModelAsset();
+                m.setId(modelId);
+                m.setProjectId(pid);
+                m.setName(e.getName());
+                m.setDeliveryWorkbookFile(f.getAbsolutePath());
+                m.setRoute(e.getKind() != null && e.getKind().contains("瞬态")
+                        ? "瞬态时刻方程" : "稳态方程");
+                return m;
+            } catch (NumberFormatException ex) {
+                return null;
+            }
+        }
+        for (EngineModels.ModelAsset a : store.listModels(pid)) {
+            if (modelId.equals(a.getId())) return a;
+        }
+        return null;
+    }
+
     @ApiOperation("创建稳态试车建模任务")
     @PostMapping("/projects/{pid}/tasks")
     @RequirePermission(Permission.CREATE)
@@ -676,10 +706,7 @@ public class EngineWorkbenchController {
                 if (upId == null || String.valueOf(upId).isEmpty()) {
                     return Result.error("请选择上游TC27组合稳态模型");
                 }
-                EngineModels.ModelAsset parent = null;
-                for (EngineModels.ModelAsset a : store.listModels(pid)) {
-                    if (String.valueOf(upId).equals(a.getId())) { parent = a; break; }
-                }
+                EngineModels.ModelAsset parent = resolveParentModelAsset(pid, String.valueOf(upId));
                 if (parent == null || parent.getDeliveryWorkbookFile() == null
                         || !new File(parent.getDeliveryWorkbookFile()).isFile()) {
                     return Result.error("上游模型缺少交付Excel,不能作为TC27瞬态更新基础");
@@ -712,10 +739,7 @@ public class EngineWorkbenchController {
                 if (upstreamModelId == null || upstreamModelId.isEmpty()) {
                     return Result.error("请选择上游TC24父模型");
                 }
-                EngineModels.ModelAsset parent = null;
-                for (EngineModels.ModelAsset a : store.listModels(pid)) {
-                    if (upstreamModelId.equals(a.getId())) { parent = a; break; }
-                }
+                EngineModels.ModelAsset parent = resolveParentModelAsset(pid, upstreamModelId);
                 if (parent == null || parent.getDeliveryWorkbookFile() == null
                         || !new File(parent.getDeliveryWorkbookFile()).isFile()) {
                     return Result.error("上游父模型缺少交付Excel,不能作为TC27更新基础");
@@ -1176,7 +1200,7 @@ public class EngineWorkbenchController {
         } else {
             out.put("binary", true);
             if ("json".equals(ext)) {
-                String content = new String(Files.readAllBytes(f.toPath()), "UTF-8");
+                String content = com.tsinghua.matlab.MatlabCharset.read(f.toPath());
                 out.put("jsonPreview", content.length() > 4096 ? content.substring(0, 4096) + "...(截断)" : content);
             }
         }
@@ -1196,8 +1220,17 @@ public class EngineWorkbenchController {
             String denied = accessDenied(store.getProject(pid));
             if (denied != null) return Result.error(denied);
             FileLibraryEntity e = fileLibraryMetaService.queryById(fileId);
-            if (e == null || !"data".equals(e.getCategory())) {
-                return Result.error("文件库条目不存在或不是数据类文件");
+            if (e == null) {
+                return Result.error("文件库条目不存在,请重新从下拉选择");
+            }
+            if (!"data".equals(e.getCategory())) {
+                // 模型交付是 model 类,不是训练数据:它应在下游任务的「选择已有模型」里指定为父模型,
+                // 而不是从训练数据槽位带入。给出明确指引,避免用户把两者混用。
+                if ("model".equals(e.getCategory())) {
+                    return Result.error("选中的是「模型成果」而非训练数据:模型成果用于下游任务的「选择已有模型」(作为父模型),"
+                            + "请到该下拉里选它;本槽位只接收试车/训练/历程等数据文件(.xlsx)。");
+                }
+                return Result.error("文件库条目不是数据类文件,本槽位只接收训练/测试/历程等数据Excel");
             }
             File src = fileBackupService.resolve(e);
             File dir = new File(store.taskWorkDir(pid, tid), "input");
@@ -2096,7 +2129,9 @@ public class EngineWorkbenchController {
                     (d, n) -> n.toLowerCase().endsWith(".md") && n.toLowerCase().contains("summary"));
             if (summary != null && summary.isFile()) {
                 byte[] raw = java.nio.file.Files.readAllBytes(summary.toPath());
-                out.put("summaryMd", new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+                // 交付程序文本产物按fopen显式UTF-8写出的,严格UTF-8优先,失败回退GBK
+                // (GBK SESSION只适用于.m源码与引擎控制台输出,此前按GBK解UTF-8 md导致界面乱码)
+                out.put("summaryMd", decodeProgramText(raw));
                 out.put("summaryFile", summary.getAbsolutePath());
             }
             out.put("confirmIdentity", t.getResult() instanceof Map
@@ -2106,6 +2141,19 @@ public class EngineWorkbenchController {
             return Result.success(out);
         } catch (IOException e) {
             return Result.error("读取F3运行资产失败: " + e.getMessage());
+        }
+    }
+
+    /** 交付程序文本产物解码:厂商md/JSON按fopen显式UTF-8写出,严格UTF-8优先,
+     *  解码失败回退GBK(引擎会话GBK只适用于.m源码与控制台输出,不适用于文本产物)。 */
+    private static String decodeProgramText(byte[] raw) {
+        try {
+            return java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(raw)).toString();
+        } catch (Exception e) {
+            return new String(raw, com.tsinghua.matlab.MatlabCharset.SESSION);
         }
     }
 
@@ -2373,7 +2421,7 @@ public class EngineWorkbenchController {
                     .body(Result.error("结果文件不存在: " + f.getName()));
             if (f.length() > 4L * 1024 * 1024) return org.springframework.http.ResponseEntity.badRequest()
                     .body(Result.error("文件过大(>4MB),请直接在输出目录查看: " + f.getName()));
-            String text = new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            String text = com.tsinghua.matlab.MatlabCharset.read(f.toPath());
             return org.springframework.http.ResponseEntity.ok()
                     .header("Content-Type", "text/plain; charset=utf-8")
                     .body(text);
@@ -2487,16 +2535,38 @@ public class EngineWorkbenchController {
     /** F3交付Excel:结果子目录深度3内最新.xlsx。 */
     private String findF3DeliveryWorkbook(File dir) {
         if (!dir.isDirectory()) return null;
+        // 模型成果必须登记为可执行父模型交付(model.xlsx,含Model工作表)。results.xlsx是结果Excel,
+        // 通常比model.xlsx晚生成,若按lastModified取最新会误选它,导致下游flight父模型报
+        // 「工作表名称 'Model' 不存在」。优先取model.xlsx,其次按表名探测含Model表的交付。
         File best = null;
         try (java.util.stream.Stream<Path> walk = java.nio.file.Files.walk(dir.toPath(), 3)) {
-            best = walk.map(Path::toFile)
+            java.util.List<File> xlsxs = walk.map(Path::toFile)
                     .filter(f -> f.isFile() && f.getName().toLowerCase().endsWith(".xlsx"))
-                    .max(Comparator.comparingLong(File::lastModified))
-                    .orElse(null);
+                    .collect(java.util.stream.Collectors.toList());
+            for (File f : xlsxs) if (f.getName().equalsIgnoreCase("model.xlsx")) return f.getAbsolutePath();
+            for (File f : xlsxs) if (hasModelSheet(f)) return f.getAbsolutePath();
+            best = xlsxs.stream().max(Comparator.comparingLong(File::lastModified)).orElse(null);
         } catch (IOException e) {
             log.warn("扫描F3交付目录失败: {}", dir, e);
         }
         return best != null ? best.getAbsolutePath() : null;
+    }
+
+    /** 轻量探测xlsx是否含Model工作表(只读workbook.xml,不依赖Excel COM)。 */
+    private boolean hasModelSheet(File xlsx) {
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(xlsx)) {
+            java.util.zip.ZipEntry e = z.getEntry("xl/workbook.xml");
+            if (e == null) return false;
+            byte[] b = new byte[8192];
+            StringBuilder sb = new StringBuilder();
+            try (java.io.InputStream in = z.getInputStream(e)) {
+                int n;
+                while ((n = in.read(b)) > 0) sb.append(new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return sb.toString().contains("name=\"Model\"");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 结果状态:已交付 | 诊断(未收敛但有效仍可交付,convergenceDoesNotBlockDelivery)。 */
