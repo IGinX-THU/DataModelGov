@@ -123,7 +123,7 @@ public class DataSourceService {
         // iginxSession.openSession();
         RemovedStorageEngineInfo removedStorageEngineInfo = new RemovedStorageEngineInfo(storageEngineInfoDto.getIp(), storageEngineInfoDto.getPort(), storageEngineInfoDto.getSchemaPrefix(), storageEngineInfoDto.getDataPrefix());
         List<RemovedStorageEngineInfo> removedStorageEngineList = Collections.singletonList(removedStorageEngineInfo);
-        iginxSession.removeStorageEngine(removedStorageEngineList);
+        iginxSession.removeStorageEngine(removedStorageEngineList, true);
         // iginxSession.closeSession();
 
         dataPermissionService.deleteByTablePrefix(tablePrefix);

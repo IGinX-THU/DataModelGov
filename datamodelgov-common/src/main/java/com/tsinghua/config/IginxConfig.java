@@ -126,9 +126,9 @@ public class IginxConfig {
         }
 
         @Override
-        public void removeStorageEngine(java.util.List<cn.edu.tsinghua.iginx.thrift.RemovedStorageEngineInfo> removedStorageEngineList) throws SessionException {
+        public void removeStorageEngine(java.util.List<cn.edu.tsinghua.iginx.thrift.RemovedStorageEngineInfo> removedStorageEngineList, boolean isForAllIginx) throws SessionException {
             executeWithRetry("removeStorageEngine", () -> {
-                delegate.removeStorageEngine(removedStorageEngineList);
+                delegate.removeStorageEngine(removedStorageEngineList, isForAllIginx);
                 return null;
             });
         }
