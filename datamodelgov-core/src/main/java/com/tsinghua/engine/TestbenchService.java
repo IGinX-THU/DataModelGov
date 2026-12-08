@@ -257,6 +257,12 @@ public class TestbenchService {
                     throw new IllegalStateException("已有全模式会话在" + cur.phase + "(runId=" + cur.runId
                             + ",由用户[" + cur.initiatorUser + "]在项目[" + cur.projectId + "]发起),请先等待其结束并关闭");
                 }
+            } else if (cur != null && cur.engine != null) {
+                // 终态会话(已结束/失败)重新准备:释放上一会话引擎进程,避免 MATLAB 实例泄漏累积
+                // (实例堆积到临界后新 MATLAB 起不来,startMatlab 无超时,prepare 表现为永久卡在"准备初态")
+                log.info("全模式重新准备: 释放终态会话残留引擎 runId={}", cur.runId);
+                closeEngine(cur.engine);
+                cur.engine = null;
             }
             String runId = "FM-" + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date());
             File workDir = store.testbenchWorkDir(projectId, runId);
@@ -803,7 +809,8 @@ public class TestbenchService {
                 try {
                     File rf = new File(dp.adapterDir == null ? new File(dpWork, "adapter") : new File(dp.adapterDir), "task-result.json");
                     if (rf.isFile()) {
-                        Map<?, ?> res = new com.fasterxml.jackson.databind.ObjectMapper().readValue(rf, Map.class);
+                        Map<?, ?> res = new com.fasterxml.jackson.databind.ObjectMapper()
+                                .readValue(com.tsinghua.matlab.MatlabCharset.read(rf.toPath()), Map.class);
                         Object cd = res == null ? null : res.get("candidateDirectory");
                         if (cd != null && new File(String.valueOf(cd)).isDirectory()) candDir = String.valueOf(cd);
                     }
@@ -926,7 +933,8 @@ public class TestbenchService {
             out.put("modelName", m.getName());
             // 落盘到task-result.json:保存完成后 /tasks/{id}/status 的result字段可直接看到目标路径与成果ID
             Files.write(new File(r.adapterDir, "task-result.json").toPath(),
-                    new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsBytes(out));
+                    com.tsinghua.matlab.MatlabCharset.bytes(
+                            new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(out)));
             r.phase = "ENDED";
             r.message = "模型包已保存: " + dest.getAbsolutePath();
             r.finishedAt = System.currentTimeMillis();
@@ -973,7 +981,8 @@ public class TestbenchService {
         File rf = new File(r.adapterDir, "task-result.json");
         if (rf.exists()) {
             try {
-                out.put("result", new com.fasterxml.jackson.databind.ObjectMapper().readValue(rf, Object.class));
+                out.put("result", new com.fasterxml.jackson.databind.ObjectMapper()
+                        .readValue(com.tsinghua.matlab.MatlabCharset.read(rf.toPath()), Object.class));
             } catch (Exception ignore) { }
         }
         // MATLAB 运行日志尾部(前端校核执行页显示):内存环形缓冲优先,空则兜底读落盘日志
@@ -1255,7 +1264,7 @@ public class TestbenchService {
         m.append("r = 'ok';\n");
         m.append("end\n");
         m.append(jsonableFn());
-        Files.write(new File(ad, "dmg_fullmode_task.m").toPath(), m.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(ad, "dmg_fullmode_task.m").toPath(), com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
     }
 
     /** dmg_designpoint_task.m:sht_design_point_task solve/commit/inspect 转发。 */
@@ -1287,7 +1296,7 @@ public class TestbenchService {
         m.append("r = 'ok';\n");
         m.append("end\n");
         m.append(jsonableFn());
-        Files.write(new File(ad, "dmg_designpoint_task.m").toPath(), m.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(ad, "dmg_designpoint_task.m").toPath(), com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
     }
 
     /** dmg_startstop_task.m:prepare→runStage链(独立离线入口同款编排)。 */
@@ -1333,7 +1342,7 @@ m.append("    case 'savepackage'\n");
         m.append("r = 'ok';\n");
         m.append("end\n");
         m.append(jsonableFn());
-        Files.write(new File(ad, "dmg_startstop_task.m").toPath(), m.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(ad, "dmg_startstop_task.m").toPath(), com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
     }
 
     private static String jsonableFn() {
@@ -1525,10 +1534,32 @@ m.append("    case 'savepackage'\n");
         // 修复版不进交付树,由后端在项目工作副本上覆盖
         PROGRAM_PATCHES.put("m_program_adaptive_tune/sht_fullmode_session.m",
                 "matlab-patches/m_program_adaptive_tune/sht_fullmode_session.m");
+        // AFO 会话:Simulink 编译缓存(CacheFolder)从"每会话独立 runtime/cache"改为
+        // 项目级共享 job/afo/_slCache——桌面客户端同目录反复运行"快"的核心就是这份
+        // 缓存复用;模型未变时 Simulink 命中缓存跳过重编译
+        PROGRAM_PATCHES.put("AFO_V_2/sht_afo_session.m",
+                "matlab-patches/AFO_V_2/sht_afo_session.m");
+        // AFO prepare:共享 Simulink 编译缓存(_slCache 跨会话)+ 阶段计时(定位准备耗时大头)
+        PROGRAM_PATCHES.put("AFO_V_2/sht_afo_prepare.m",
+                "matlab-patches/AFO_V_2/sht_afo_prepare.m");
+        // AFO 初始化:eval 长字符串改脚本文件执行(JIT),修复数学初始化循环逐行解释过慢
+        PROGRAM_PATCHES.put("AFO_V_2/sht_afo_initialize.m",
+                "matlab-patches/AFO_V_2/sht_afo_initialize.m");
+        // AFO 结构性手术独立函数(命令替换+记录器+布线+保存,幂等),启动预装配与 prepare 共用
+        PROGRAM_PATCHES.put("AFO_V_2/sht_afo_surgery.m",
+                "matlab-patches/AFO_V_2/sht_afo_surgery.m");
+        // AFO 启动预装配:服务启动期在专属引擎里装好改装模型并常驻内存,首场prepare免load免手术
+        PROGRAM_PATCHES.put("AFO_V_2/sht_afo_presurgery.m",
+                "matlab-patches/AFO_V_2/sht_afo_presurgery.m");
+        // AFO 显示字典进程级memoize:readtable解析CSV每次1~9s,键=CSV/通道字典mtime+字节数,
+        // 文件变化自动失效;引擎复位clear sht_afo_session不影响本函数persistent
+        PROGRAM_PATCHES.put("AFO_V_2/sht_afo_catalog.m",
+                "matlab-patches/AFO_V_2/sht_afo_catalog.m");
     }
 
-    private void applyProgramPatches(File programsRoot) {
+    static void applyProgramPatches(File programsRoot) {
         if (programsRoot == null || !programsRoot.isDirectory()) return;
+        java.util.LinkedHashSet<File> changedDirs = new java.util.LinkedHashSet<>();
         for (Map.Entry<String, String> e : PROGRAM_PATCHES.entrySet()) {
             File target = new File(programsRoot, e.getKey());
             byte[] patch = readClasspathResource(e.getValue());
@@ -1548,12 +1579,17 @@ m.append("    case 'savepackage'\n");
             try {
                 Files.createDirectories(target.getParentFile().toPath());
                 Files.write(target.toPath(), patch);
+                changedDirs.add(target.getParentFile());
                 log.info("已应用交付程序补丁(交付树不动,后端修复工作副本): {} -> {}", e.getValue(), target);
             } catch (IOException ex) {
                 log.warn("交付程序补丁写入失败({}): {}", target, ex.getMessage());
             }
         }
-        touchProgramScripts(programsRoot);
+        // 只 touch 补丁实际变化的子树:无条件 touch 会把常驻引擎的全部函数标记过期,
+        // 每次 prepare 都触发全量重解析(实测准备耗时 67s→570s);内容未变时引擎缓存保持有效
+        for (File dir : changedDirs) {
+            if (dir.isDirectory()) touchProgramScripts(dir);
+        }
     }
 
     /**
@@ -1561,7 +1597,7 @@ m.append("    case 'savepackage'\n");
      * provision 复制保留旧 mtime 时,长命引擎池进程会一直使用启动时解析的旧版函数
      * (实测:磁盘已是新版、新进程调用正常,引擎池却报旧版才有的错误)。touch 后强制重读。
      */
-    private void touchProgramScripts(File programsRoot) {
+    private static void touchProgramScripts(File programsRoot) {
         try (Stream<Path> walk = Files.walk(programsRoot.toPath())) {
             long now = System.currentTimeMillis();
             int[] n = {0};
@@ -1575,7 +1611,7 @@ m.append("    case 'savepackage'\n");
         }
     }
 
-    private byte[] readClasspathResource(String path) {
+    private static byte[] readClasspathResource(String path) {
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
         if (cl == null) cl = TestbenchService.class.getClassLoader();
         try (java.io.InputStream in = cl.getResourceAsStream(path)) {
