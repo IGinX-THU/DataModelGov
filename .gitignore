@@ -36,3 +36,4 @@ logs/
 job/
 project/
 datamodelgov-server/src/main/resources/matlab/
+datamodelgov-server/src/main/resources/programs/
