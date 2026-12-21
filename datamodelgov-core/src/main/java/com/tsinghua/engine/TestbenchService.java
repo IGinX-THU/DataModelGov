@@ -2,6 +2,9 @@ package com.tsinghua.engine;
 
 import com.mathworks.engine.MatlabEngine;
 import com.tsinghua.auth.util.AuthUtil;
+import com.tsinghua.dmgcpp.DmgCppClient;
+import com.tsinghua.dmgcpp.DmgCppServerManager;
+import com.tsinghua.dmgcpp.DmgCppStatusMapper;
 import com.tsinghua.matlab.MatlabNativeLibrary;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -48,8 +51,31 @@ public class TestbenchService {
     @Autowired
     private EngineTestbenchRecordService testbenchRecordService;
 
+    @Autowired(required = false)
+    private DmgCppClient dmgCppClient;
+
+    @Autowired(required = false)
+    private DmgCppServerManager dmgCppServer;
+
     private static final String R06_IN_CLASSPATH = "matlab/delivery/programs";
     private static final String PROG_SUBDIR = "m_program_adaptive_tune";
+
+    private boolean isDmgCppActive() {
+        return dmgCppClient != null && dmgCppServer != null && dmgCppServer.isAvailable();
+    }
+
+    /** engine.mode 是否为 cpp（单引擎语义：cpp 模式只走 dmg-server，不回退 MATLAB）。 */
+    private boolean isCppEngine() {
+        return "cpp".equalsIgnoreCase(engineMode);
+    }
+
+    /** cpp 模式硬校验：dmg-server 未就绪直接报错，绝不回退 MATLAB。 */
+    private void requireCppEngineReady() throws IOException {
+        if (isCppEngine() && !isDmgCppActive()) {
+            throw new IOException("engine.mode=cpp 但 dmg-server 未就绪（单引擎模式，不回退 MATLAB）；"
+                    + "请查看 DataModelGov-cpp/logs/dmg-server.log");
+        }
+    }
 
     /** 交付树根可配置解析(engine.r06.root):磁盘路径优先,classpath/内置资源/jar 兜底。 */
     @Autowired(required = false)
@@ -90,6 +116,8 @@ public class TestbenchService {
         Map<String, Object> config;
         String programDir;
         MatlabEngine engine;
+        /** true=本会话由 DataModelGov-cpp dmg-server 执行 */
+        boolean cpp;
     }
 
     /* ---------- 一次性任务(F-09/F-10) ---------- */
@@ -105,8 +133,21 @@ public class TestbenchService {
     @org.springframework.beans.factory.annotation.Value("${matlab.engine.pool-size:4}")
     private int enginePoolSize;
 
-    @org.springframework.beans.factory.annotation.Value("${matlab.engine.enabled:true}")
-    private boolean engineEnabled;
+    @org.springframework.beans.factory.annotation.Value("${engine.mode:cpp}")
+    private String engineMode;
+
+    /** 引擎模式静态镜像:供 static 工具方法(applyProgramPatches 等)判断。 */
+    private static volatile String STATIC_ENGINE_MODE = "cpp";
+
+    @javax.annotation.PostConstruct
+    private void syncEngineModeStatic() {
+        STATIC_ENGINE_MODE = engineMode;
+    }
+
+    /** cpp 模式下 C++ 不执行 .m:MATLAB 补丁与 mtime 刷新整个跳过。 */
+    static boolean matlabPatchesNeeded() {
+        return !"cpp".equalsIgnoreCase(STATIC_ENGINE_MODE);
+    }
 
     private volatile com.tsinghua.matlab.MatlabEnginePool enginePool;
 
@@ -130,7 +171,10 @@ public class TestbenchService {
 
     /** 任务执行引擎池(懒加载;起动停车/设计点任务并行借用,stdout自动落盘+回调)。 */
     private com.tsinghua.matlab.MatlabEnginePool requirePool() {
-        if (!engineEnabled) throw new IllegalStateException("MATLAB引擎被禁用(matlab.engine.enabled=false)");
+        if (!"matlab".equalsIgnoreCase(engineMode)) {
+            throw new IllegalStateException("当前 engine.mode=" + engineMode
+                    + "，MATLAB 引擎池未启用（仅 engine.mode=matlab 时预热/可用）");
+        }
         if (enginePool == null) {
             synchronized (this) {
                 if (enginePool == null) {
@@ -156,6 +200,10 @@ public class TestbenchService {
         Long finishedAt;
         Map<String, Object> config;
         MatlabEngine engine;
+        /** true=本任务由 DataModelGov-cpp /v1/tasks 执行 */
+        boolean cpp;
+        /** dmg-server 返回的 jobId */
+        String cppJobId;
         /** 安全停止请求(效果07-20):置位后MATLAB在当前阶段完成后协同退出;可撤销。 */
         volatile boolean stopRequested;
         /** MATLAB stdout 环形缓冲(约200KB),状态接口取尾部给前端显示 */
@@ -185,6 +233,10 @@ public class TestbenchService {
     @PostConstruct
     void init() {
         log.info("数字试车台接入层就绪(F-09设计点/F-10起动停车/F-11全模式会话)");
+        if (isCppEngine() || isDmgCppActive()) {
+            log.info("试车台使用 DataModelGov-cpp 引擎(engine.mode=cpp)，跳过 MATLAB 原生库预热");
+            return;
+        }
         // 提前注入MATLAB原生库路径(与AfoService一致,保证首次会话引擎可用)
         try {
             MatlabNativeLibrary.prepare(null);
@@ -279,6 +331,8 @@ public class TestbenchService {
             s.createdAt = System.currentTimeMillis();
             s.config = cfg;
             s.initiatorUser = AuthUtil.getCurrentUsername();
+            s.cpp = isCppEngine();
+            if (s.cpp) requireCppEngineReady();
             s.message = "准备全模式运行资产";
             fmSession = s;
             writeFullmodeIndex(s);
@@ -294,6 +348,23 @@ public class TestbenchService {
     public Map<String, Object> fullmodeRun(String projectId) throws IOException {
         FullmodeSession s = requireFullmode(projectId);
         checkFullmodeOperator(s);
+        if (s.cpp) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("phase", "RUNNING");
+            s.phase = "RUNNING";
+            s.message = "C++仿真运行中";
+            writeFullmodeIndex(s);
+            try {
+                Map<String, Object> cmd = new LinkedHashMap<>();
+                cmd.put("kind", "run");
+                writeCppInboxCommand(s, cmd);
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalStateException("C++推进命令下发失败: " + e.getMessage(), e);
+            }
+            return out;
+        }
         if (!"READY".equals(s.phase) && !"PAUSED".equals(s.phase)) {
             throw new IllegalStateException("当前会话状态为" + s.phase + ",需要READY/PAUSED");
         }
@@ -455,6 +526,22 @@ public class TestbenchService {
         if (!"RUNNING".equals(s.phase) && !"READY".equals(s.phase) && !"PAUSED".equals(s.phase)) {
             throw new IllegalStateException("当前状态" + s.phase + "不接受命令");
         }
+        if (s.cpp) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            if ("resume".equals(kind)) return fullmodeRun(projectId);
+            Map<String, Object> cmd = new LinkedHashMap<>();
+            cmd.put("kind", kind);
+            cmd.put("action", kind);
+            if (value != null) cmd.put("value", value);
+            if ("save".equals(kind)) {
+                if (!"PAUSED".equals(s.phase)) throw new IllegalStateException("暂停后才能保存完整快照;运行中请先暂停");
+                cmd.put("folder", new File(s.outputDir, "save").getAbsolutePath().replace('\\', '/'));
+            }
+            writeCppInboxCommand(s, cmd);
+            out.put("accepted", true);
+            out.put("note", "C++引擎命令已写入inbox");
+            return out;
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         if ("save".equals(kind)) {
             if (!"PAUSED".equals(s.phase)) {
@@ -518,7 +605,16 @@ public class TestbenchService {
             throw new IllegalStateException("无活动全模式会话;请先发起准备");
         }
         if ("RUNNING".equals(s.phase)) throw new IllegalStateException("运行中不能关闭;先结束计算");
-        if (s.engine != null) {
+        if (s.cpp) {
+            try {
+                Map<String, Object> cmd = new LinkedHashMap<>();
+                cmd.put("kind", "close");
+                cmd.put("action", "close");
+                writeCppInboxCommand(s, cmd);
+            } catch (Exception e) {
+                log.warn("C++ fullmode close命令写入失败(仍关闭Java会话): {}", e.getMessage());
+            }
+        } else if (s.engine != null) {
             try {
                 fevalFullmode(s, "close", null);
             } catch (Exception e) {
@@ -564,22 +660,40 @@ public class TestbenchService {
                         + ",由用户[" + cur.initiatorUser + "]在项目[" + cur.projectId + "]发起),请先等待其结束并关闭");
             }
             File snap = findFileRecursive(store.testbenchWorkDir(projectId, runId), "snapshot.mat");
-            if (snap == null) throw new IOException("该记录未找到快照文件(snapshot.mat)");
+            boolean cppSnapshot = false;
+            if (snap == null) {
+                // C++ 引擎会话的快照是 fullmode_snapshot.json(+.bin);MATLAB 会话是 snapshot.mat
+                snap = findFileRecursive(store.testbenchWorkDir(projectId, runId), "fullmode_snapshot.json");
+                cppSnapshot = snap != null;
+            }
+            if (snap == null) throw new IOException("该记录未找到快照文件(snapshot.mat 或 fullmode_snapshot.json)");
             Map<String, Object> cfg = listMeta(store.testbenchSessionDir(projectId), "fm-").stream()
                     .filter(m -> runId.equals(String.valueOf(m.get("runId")))).findFirst()
                     .map(m -> (Map<String, Object>) m.get("config")).orElse(new LinkedHashMap<>());
             Map<String, Object> prep = fullmodePrepare(projectId, cfg);
             FullmodeSession s = fmSession;
             if (s == null) throw new IOException("恢复会话创建失败");
+            if (cppSnapshot && !s.cpp) {
+                throw new IOException("该记录为C++引擎快照(fullmode_snapshot.json);当前dmg-cpp引擎不可用,无法恢复");
+            }
+            if (!cppSnapshot && s.cpp) {
+                throw new IOException("该记录为MATLAB快照(snapshot.mat);C++引擎无法读取MATLAB快照,请在MATLAB环境恢复");
+            }
+            final boolean cppRestore = cppSnapshot;
             final File snapFile = snap;
             s.phase = "PREPARING";
             s.message = "恢复快照: " + snapFile.getName();
             writeFullmodeIndex(s);
             fmExecutor.submit(() -> {
                 try {
-                    Map<String, Object> restoreCmd = new LinkedHashMap<>();
-                    restoreCmd.put("snapshotFile", snapFile.getAbsolutePath().replace('\\', '/'));
-                    fevalFullmode(s, "restore", restoreCmd);
+                    if (cppRestore) {
+                        cppFullmodeRestore(s, snapFile);
+                    } else {
+                        Map<String, Object> restoreCmd = new LinkedHashMap<>();
+                        restoreCmd.put("snapshotFile", snapFile.getAbsolutePath().replace('\\', '/'));
+                        fevalFullmode(s, "restore", restoreCmd);
+                        refreshFullmodeStatusFile(s);
+                    }
                     s.phase = "PAUSED";
                     s.message = "快照恢复完成;处于暂停态,可继续推进";
                     writeFullmodeIndex(s);
@@ -639,6 +753,10 @@ public class TestbenchService {
 
     /** prepare动作:启动专用引擎→prepare(user)→begin。 */
     private void fullmodeExec(FullmodeSession s, String action, Map<String, Object> extra) {
+        if (s.cpp) {
+            fullmodeExecCpp(s);
+            return;
+        }
         try {
             File progCopy = ensureProgramSource(s.projectId);
             s.programDir = progCopy.getAbsolutePath();
@@ -667,6 +785,88 @@ public class TestbenchService {
             s.engine = null;
             writeFullmodeIndex(s);
         }
+    }
+
+    /** DataModelGov-cpp 全模式准备：dmg-server 拉起长驻 worker，Java 侧只读 adapter/status.json。 */
+    private void fullmodeExecCpp(FullmodeSession s) {
+        try {
+            File cRuntime = cppCRuntimeDir(s.projectId); // GTESS 从 C_runtime 加载 Turboshaft-TS.mdl/MAP
+            s.programDir = cRuntime.getAbsolutePath();
+            Map<String, Object> cfg = new LinkedHashMap<>();
+            if (s.config != null) cfg.putAll(s.config);
+            cfg.put("sessionId", s.runId);
+            cfg.put("workDirectory", s.outputDir.replace('\\', '/'));
+            cfg.put("runtimeDirectory", cRuntime.getAbsolutePath().replace('\\', '/'));
+            String lib = dmgCppServer.gtessMainLibrary();
+            if (lib != null && !lib.isEmpty()) cfg.put("gtessLibraryPath", lib.replace('\\', '/'));
+            dmgCppClient.prepareFullmode(s.runId, s.outputDir, cfg);
+            s.phase = "READY";
+            s.message = "C++全模式会话已就绪";
+            logLine(s, "C++全模式会话已就绪");
+            writeFullmodeIndex(s);
+        } catch (Exception e) {
+            log.error("fullmode C++ 准备失败: {}", s.runId, e);
+            s.phase = "FAILED";
+            s.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            s.message = "准备失败";
+            writeFullmodeIndex(s);
+        }
+    }
+
+    /** 向 C++ 全模式 worker 的 inbox 写命令（worker 每 25ms 轮询）。 */
+    private void writeCppInboxCommand(FullmodeSession s, Map<String, Object> cmd) throws IOException {
+        File inbox = new File(new File(s.adapterDir).getParentFile(), "inbox");
+        if (!inbox.exists() && !inbox.mkdirs()) throw new IOException("无法创建inbox目录: " + inbox);
+        Map<String, Object> c = new LinkedHashMap<>(cmd);
+        if (!c.containsKey("requestId")) c.put("requestId", "dm_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        String id = String.valueOf(c.get("requestId"));
+        File tmp = new File(inbox, id + ".json.tmp");
+        File target = new File(inbox, id + ".json");
+        com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
+        om.configure(com.fasterxml.jackson.core.JsonGenerator.Feature.ESCAPE_NON_ASCII, true);
+        Files.write(tmp.toPath(), om.writeValueAsBytes(c));
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /** C++ 全模式快照恢复:inbox 下发 restore 命令(worker 先关闭预置会话再从 fullmode_snapshot.json 恢复),
+     *  轮询 processed_commands 回执与 adapter/status.json,恢复完成后会话处于 paused 态。 */
+    private void cppFullmodeRestore(FullmodeSession s, File snapshotJson) throws Exception {
+        Map<String, Object> cmd = new LinkedHashMap<>();
+        String requestId = "fm_restore_" + System.currentTimeMillis();
+        cmd.put("kind", "restore");
+        cmd.put("requestId", requestId);
+        cmd.put("snapshotFile", snapshotJson.getAbsolutePath().replace('\\', '/'));
+        Map<String, Object> override = new LinkedHashMap<>();
+        if (s.programDir != null && !s.programDir.isEmpty()) {
+            override.put("runtimeDirectory", s.programDir.replace('\\', '/'));
+        }
+        String lib = dmgCppServer.gtessMainLibrary();
+        if (lib != null && !lib.isEmpty()) override.put("gtessLibraryPath", lib.replace('\\', '/'));
+        if (!override.isEmpty()) cmd.put("locationOverride", override);
+        writeCppInboxCommand(s, cmd);
+        logLine(s, "已下发C++快照恢复命令: " + snapshotJson.getAbsolutePath());
+        // 轮询回执(120s超时):回执 error 直接失败;成功后再确认 status.json 进入 paused
+        File doneDir = new File(new File(s.adapterDir).getParentFile(), "processed_commands");
+        File receipt = new File(doneDir, requestId + ".json.receipt.json");
+        File statusFile = new File(s.adapterDir, "status.json");
+        long deadline = System.currentTimeMillis() + 120_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (receipt.isFile()) {
+                Map<String, Object> r = new com.fasterxml.jackson.databind.ObjectMapper().readValue(receipt, Map.class);
+                if ("error".equals(String.valueOf(r.get("state")))) {
+                    throw new IOException("C++快照恢复失败: " + r.get("error"));
+                }
+                if (statusFile.isFile()) {
+                    Map<String, Object> st = new com.fasterxml.jackson.databind.ObjectMapper().readValue(statusFile, Map.class);
+                    if ("paused".equalsIgnoreCase(String.valueOf(st.get("lifecycle")))) {
+                        logLine(s, "C++快照恢复完成;会话处于暂停态");
+                        return;
+                    }
+                }
+            }
+            Thread.sleep(500L);
+        }
+        throw new IOException("C++快照恢复超时(120s): 未收到回执或会话未进入paused态");
     }
 
     /** feval一个fullmode动作:写action配置→适配器→读取JSON结果。 */
@@ -761,6 +961,7 @@ public class TestbenchService {
         r.projectId = projectId;
         r.taskId = taskId;
         r.kind = kind;
+        r.cpp = isDmgCppActive();
         // 任务目录:合同由程序 local_prepare/sht_startstop_modeling_task('prepare') 自建
         r.taskDirectory = workDir.getAbsolutePath();
         r.adapterDir = adapterDir.getAbsolutePath();
@@ -1002,6 +1203,14 @@ public class TestbenchService {
     public Map<String, Object> requestTaskStop(String projectId, String taskId, boolean cancel) throws IOException {
         TaskRun r = requireTask(projectId, taskId);
         r.stopRequested = !cancel;
+        if (r.cpp && r.cppJobId != null && !cancel) {
+            try {
+                dmgCppClient.taskStop(r.cppJobId);
+                r.appendLog("[java] 已向 dmg-cpp 任务发送停止请求: " + r.cppJobId);
+            } catch (Exception e) {
+                throw new IOException("dmg-cpp 停止请求失败: " + e.getMessage(), e);
+            }
+        }
         // 文件通道:M-file适配器按阶段轮询该标志(写入/删除即生效,无需引擎调用)
         if (r.taskDirectory != null && !r.taskDirectory.isEmpty()) {
             File flag = new File(r.taskDirectory, "stop_requested");
@@ -1097,6 +1306,14 @@ public class TestbenchService {
 
     private void taskExec(TaskRun r) {
         try {
+            if (r.cpp) {
+                boolean dp = "design_point".equals(r.kind);
+                Map<String, Object> res = runTaskViaDmgCpp(r, dp ? "F-09-3" : "F-10", dp ? "solve" : "run");
+                r.phase = "ENDED";
+                r.message = dp ? "C++设计点求解完成" : "C++起动停车任务完成";
+                r.finishedAt = System.currentTimeMillis();
+                return;
+            }
             File progCopy = ensureProgramSource(r.projectId);
             boolean dp = "design_point".equals(r.kind);
             if (dp) writeDesignPointAdapter(new File(r.adapterDir), progCopy);
@@ -1132,6 +1349,13 @@ public class TestbenchService {
 
     private void designPointCommit(TaskRun r) {
         try {
+            if (r.cpp) {
+                runTaskViaDmgCpp(r, "F-09-3", "commit");
+                r.phase = "COMMITTED";
+                r.message = "设计已提交(C++写入原选定MDL并复现)";
+                r.finishedAt = System.currentTimeMillis();
+                return;
+            }
             File progCopy = ensureProgramSource(r.projectId);
             writeDesignPointAdapter(new File(r.adapterDir), progCopy);
             runTaskViaRunner(r, "dmg_designpoint_task", "commit", null);
@@ -1173,6 +1397,35 @@ public class TestbenchService {
         runner.run();
         File rf = new File(resultFile);
         return rf.isFile() ? new com.fasterxml.jackson.databind.ObjectMapper().readValue(rf, Map.class) : new LinkedHashMap<>();
+    }
+
+    /** 经 dmg-server /v1/tasks 执行 F-09/F-10；结果写回 adapter/task-result.json 保持前端合同不变。 */
+    private Map<String, Object> runTaskViaDmgCpp(TaskRun r, String featureId, String action) throws Exception {
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        if (r.config != null) cfg.putAll(r.config);
+        cfg.put("taskDirectory", r.taskDirectory.replace('\\', '/'));
+        File cppRuntime = cppCRuntimeDir(r.projectId);
+        cfg.put("runtimeDirectory", cppRuntime.getAbsolutePath().replace('\\', '/'));
+        // F-09/F-10 的 C++ 实现从 sourceDirectory 拼模型路径(solve 读 Turboshaft-TS.mdl,commit 回写原 MDL),
+        // 与 MATLAB 路径的 resolve_c_root 语义对齐;缺它 C++ 会拿空目录拼出裸文件名报 Cannot open text file
+        cfg.put("sourceDirectory", cppRuntime.getAbsolutePath().replace('\\', '/'));
+        String lib = dmgCppServer.gtessMainLibrary();
+        if (lib != null && !lib.isEmpty()) cfg.put("gtessLibraryPath", lib.replace('\\', '/'));
+        Map<String, Object> submitted = dmgCppClient.submitTask(featureId, action, r.taskDirectory, cfg);
+        String jobId = submitted.get("jobId") == null ? null : String.valueOf(submitted.get("jobId"));
+        if (jobId == null || jobId.isEmpty()) throw new IllegalStateException("dmg-cpp 未返回 jobId");
+        r.cppJobId = jobId;
+        Map<String, Object> last = dmgCppClient.waitTask(jobId, 10 * 60 * 1000L);
+        String status = last == null ? "" : String.valueOf(last.get("status"));
+        Map<String, Object> result = dmgCppClient.taskResult(jobId);
+        if (result == null) result = new LinkedHashMap<>();
+        result.put("cppStatus", status);
+        result.put("cppJobId", jobId);
+        File rf = new File(r.adapterDir, "task-result.json");
+        com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
+        Files.write(rf.toPath(), om.writeValueAsBytes(result));
+        if ("FAILED".equalsIgnoreCase(status)) throw new IllegalStateException("C++任务失败: " + result);
+        return result;
     }
 
     private TaskRun requireTask(String projectId, String taskId) throws IOException {
@@ -1372,6 +1625,34 @@ m.append("    case 'savepackage'\n");
     /* ================= 程序源与工具 ================= */
 
     /** m_program_adaptive_tune程序源:项目工作目录优先→target/classes→jar解压兜底。 */
+    /** C++ 引擎运行时程序目录(m_program_adaptive_tune):cpp.program-root / matlab.r06.root
+     *  配置的程序层优先(共享一份,免逐项目复制),配置缺失时按项目自包含副本兜底(复制+补C_runtime+补丁)。 */
+    private File cppProgramSource(String projectId) throws IOException {
+        File pd = dmgCppServer != null ? dmgCppServer.programDir("m_program_adaptive_tune") : null;
+        if (pd != null && new File(pd, "Start_FullModeSimulation_01.m").isFile()) return pd;
+        return ensureProgramSource(projectId);
+    }
+
+    /** C++ 引擎 runtime 定位:与 MATLAB resolve_c_root 同源——指向 C_runtime C工程
+     *  (三件套 Turboshaft-TS.mdl/Turboshaft-TS-Split.mdl/x64/Release,GTESS 从该目录加载模型/MAP)。
+     *  配置层(cpp.program-root/matlab.r06.root)优先;项目自包含副本由 ensureCRuntime 兜底补齐。 */
+    private File cppCRuntimeDir(String projectId) throws IOException {
+        File pd = dmgCppServer != null ? dmgCppServer.programDir("C_runtime") : null;
+        if (pd != null && hasCProjectFiles(pd)) return pd;
+        File programsRoot = workProgramsDir(projectId).getParentFile();
+        ensureCRuntime(programsRoot);
+        File cr = new File(programsRoot, "C_runtime");
+        if (hasCProjectFiles(cr)) return cr;
+        File[] subs = programsRoot.listFiles(File::isDirectory);
+        if (subs != null) {
+            for (File d : subs) {
+                if (hasCProjectFiles(d)) return d;
+            }
+        }
+        throw new IOException("未找到C_runtime C工程(需含 Turboshaft-TS.mdl/Turboshaft-TS-Split.mdl/"
+                + "x64/Release);请配置 cpp.program-root 指向交付程序层,或在项目程序树下放置C_runtime目录");
+    }
+
     private synchronized File ensureProgramSource(String projectId) throws IOException {
         File user = workProgramsDir(projectId);
         if (new File(user, "Start_FullModeSimulation_01.m").isFile()) {
@@ -1558,6 +1839,7 @@ m.append("    case 'savepackage'\n");
     }
 
     static void applyProgramPatches(File programsRoot) {
+        if (!matlabPatchesNeeded()) return; // cpp 单引擎模式:C++ 不执行 .m,无需补丁与 mtime 刷新
         if (programsRoot == null || !programsRoot.isDirectory()) return;
         java.util.LinkedHashSet<File> changedDirs = new java.util.LinkedHashSet<>();
         for (Map.Entry<String, String> e : PROGRAM_PATCHES.entrySet()) {

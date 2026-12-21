@@ -73,6 +73,16 @@ fi
 
 echo "=========================================="
 
+# ===== Stop dmg-server (Java @PreDestroy 优先；这里兜底) =====
+DEPLOY_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+for pid in $(ps aux | grep "[d]mg-server" | awk '{print $2}'); do
+  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+  case "$cmd" in
+    *DataModelGov-cpp*) echo "Stopping dmg-server pid $pid"; kill -TERM "$pid" 2>/dev/null || true ;;
+    *) ;;
+  esac
+done
+
 # ===== Stop MATLAB daemon engines (follow application lifecycle) =====
 RUN_DIR="$(cd "$(dirname "$0")/.." && pwd)/run"
 for f in "$RUN_DIR"/matlab-daemon-*.pid; do

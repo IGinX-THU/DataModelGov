@@ -11,14 +11,17 @@
 > 内置交付树固定放在 `src/main/resources/matlab/delivery/`（版本无关的固定目录名，
 > 当前为 R065）。升级 MATLAB 程序版本时，把新交付包 `程序/` 的内层内容
 > （advanced_C、docs、examples、manifests、programs、tools）整树覆盖该目录即可，代码零改动。
-> 也可通过 `engine.r06.root` 指向外部原始交付包（自动扫描定位，见 application.yml 注释）。
+> 也可通过 `matlab.r06.root` 指向外部原始交付包（自动扫描定位，见 application.yml 注释）。
 
 ## 构建 / 运行
 
 ```powershell
 mvn -o -pl datamodelgov-core -am compile -DskipTests   # 快速编译核心模块
 mvn -o package -DskipTests                             # 打包（server 模块产出可执行 jar）
-```
+# ⚠️ 打包必须带 -am（或先 mvn install core）：core pom 的 matlab-engine systemPath 用 ${project.basedir} 相对路径，
+#    无 -am 时 Maven 从 ~/.m2 读 core pom 会判 invalid，core 全部传递依赖（POI 等 ~40 个 jar）静默丢失，
+#    目标机表现为 NoClassDefFoundError: org/apache/poi/ss/usermodel/Sheet。
+#    正确命令: mvn -o -pl datamodelgov-server -am package -DskipTests```
 
 - JDK 8（`java.version=1.8`），Maven 3.9。
 - 源码文件必须是**不带 BOM 的 UTF-8**，否则 javac 报 `非法字符: '\ufeff'`。
@@ -126,3 +129,84 @@ java -jar datamodelgov-server\target\datamodelgov-server-1.0.0.jar
 - 错误边界：插件加载/运行异常不破坏主页面，只在 footer 提示。
 - 认证：插件 JS/CSS 通过 `?token=<jwt>` query 参数认证（`import()` 不支持自定义 header）。
 - 示例插件：`program-templates/afo-extra.js`（实时扭矩监控面板）。
+
+## DataModelGov-cpp 原生引擎对接
+
+- develop 分支新增 `com.tsinghua.dmgcpp`：`DmgCppProperties` / `DmgCppClient` /
+  `DmgCppServerManager` / `DmgCppStatusMapper`。`engine.mode=cpp` 时优先走
+  `dmg-server`（127.0.0.1:18080），未部署或健康检查失败自动回退 MATLAB 路径。
+- 不改变 Controller、前端与文件契约：AFO 仍读写 `outputDir/{status,channels}.json`、
+  `inbox/*.json`、`stream/*.json`；全模式仍读写 `adapter/status.json` 与 `inbox/*.json`。
+- Service 分流点：`AfoService.prepare/run/save/close`、`TestbenchService.fullmode*`
+  与 `runTask`（F-09/F-10 走 `/v1/tasks`）；C++ 会话由 worker 自行推进，Java 侧只同步状态。
+- 建模类页面（`Tc24Service` / `F3FlightService`，F-01~F-08）统一经
+  `ModelingRunnerFactory`：C++ 可用时走 `DmgCppModelingRunner` → `/v1/tasks`，
+  否则回退 `MatlabFunctionRunner`。`runtimeDirectory` 从 config 的 `programRoot`/路径
+  回溯到含 `Turboshaft-TS.mdl` 的程序目录，`gtessLibraryPath` 由 `DmgCppServerManager` 解析。
+- C++ 结果统一落在 `<workDir>/adapter/task-result.json`，再拷回 Java 适配器约定的
+  `resultFile`（`result.json` / `uq-result.json` / `prep-result.json` 等），前端零改动。
+- 零 MATLAB 补齐（2026-12-21）：
+  - TC24 安全停止：C++ 模式直写 `{outputDirectory}/run_control/stop_request.json`
+    （RunControl 契约），不再借道 `dmg_tc24_stop` M 适配器；MATLAB 模式保持原路径。
+  - F-09 设计点 commit：`designPointCommit` 在 C++ 会话走 `/v1/tasks`（feature=F-09-3, action=commit）。
+  - F-11 快照恢复：C++ 会话快照为 `fullmode_snapshot.json(+.bin)`，Java 下发 inbox
+    `restore` 命令（worker 先 close 再 restore，支持 `locationOverride` 重定位
+    runtimeDirectory/gtessLibraryPath），轮询 processed_commands 回执与 status.json 到 paused；
+    MATLAB 快照（snapshot.mat）仍走 MATLAB 引擎，二者互不兼容并给出明确报错。
+  - 工作台引擎状态栏：`engine.mode=cpp` 时显示 `[C++] 原生引擎(dmg-server)已就绪/未就绪`，
+    不再误报 MATLAB 引擎模式未启用。
+- 本地 Excel 明细回读（`dmg_f34_d_read` / `dmg_tc24_read` / `dmg_tc27_read`）仍走 MATLAB；
+  C++ 任务自身会产出 UQ/明细交付文件，Java 读回器按交付格式读取。
+- 程序路径配置化（同 MATLAB 的 matlab.r06.root 语义）：`cpp.program-root` 配置
+  programs 层（含 m_program_adaptive_tune/AFO_V_2/C_runtime），相对/绝对路径、配置到
+  交付树根或程序层均可（自动向下最多3层定位）。解析顺序：program-root → matlab.r06.root
+  交付树 programs 层（一份配置两引擎共用）→ 项目自包含副本（<workdir>/programs）兜底。
+  接入点：`DmgCppServerManager.programsDir()/programDir(sub)`、`DmgCppModelingRunner`
+  runtimeDirectory、`TestbenchService.cppProgramSource`（F-09/F-10/F-11）、
+  `AfoService.runPrepareCpp`（AFO_V_2 + 通道CSV）。
+- UQ 结果明细零 MATLAB 回读：TC27 交付走新增 `Tc27DeliveryDetailReader`（Java POI 直读
+  ParameterDictionary/PosteriorSamples/Manifest，产出与 dmg_tc27_read.m 同构 parameterTable，
+  失败回退 MATLAB）；TC24 C++ UQ 交付（posterior_*.xlsx）直接复用 C++ 任务写出的
+  `<runId>_dmg_uq_detail.json`；F3 系列维持 `F3DeliveryDetailReader` POI 优先。
+  辨识明细 result_view.mat 为 MATLAB 专属产物，C++ 运行的辨识明细来自 task-result.json。
+- 建模任务超时：`cpp.task-timeout-ms`（默认 6 小时，覆盖飞参整批/自演化）。
+- 部署包双平台布局：`DataModelGov-cpp/bin/linux/{dmg-server,dmg-worker,libgtess_*.so}`
+  与 `DataModelGov-cpp/bin/windows/{dmg-server.exe,dmg-worker.exe,gtess_*.dll}`
+  （Linux 产物来自 `DataModelGov-cpp/build`，Windows 产物约定放 `DataModelGov-cpp/build-win`，
+  未编译的平台打包时自动跳过）。Java 按运行平台自动选择：`DmgCppServerManager.binDir()`
+  先找 `bin/<linux|windows>`，回退扁平 `bin/` 与开发态 `build/bin`；可执行名 Windows 补
+  `.exe`，gtess 库按平台找 `libgtess_*.so` / `gtess_*.dll`。`engine.mode`（matlab | cpp）
+  是唯一引擎开关（cpp=C++ 优先回退 MATLAB，matlab=全 MATLAB），与平台无关。
+  配置段命名：C++ 引擎为 `cpp.*`（与 `matlab.*` 对应），engine 下仅保留 `mode` 公共开关，
+  MATLAB 专属的 r06.root/afo.* 已并入 `matlab.*`。
+  `bin/start.sh` 兜底 chmod（含子目录），`stop.sh`/`stop.bat` 兜底停止 dmg-server
+  （stop.bat 用 `taskkill /f` 强杀 Java 不走 @PreDestroy，必须兜底杀 dmg-server.exe）。
+- 单引擎语义（2026-12-21 起）：`engine.mode` 决定唯一执行后端，**无回退机制**——
+  cpp 模式下 dmg-server 未就绪直接报错（提示查看 DataModelGov-cpp/logs/dmg-server.log），
+  绝不静默回退 MATLAB；matlab 模式下不使用 C++。MATLAB 引擎池/AFO 专属引擎预热仅
+  在 matlab 模式进行；cpp 模式对应预热为 DmgCppServerManager 就绪后异步走一次
+  /v1/catalog（验证 dmg-server→dmg-worker 链路 + 预热页缓存）。
+  `matlab.engine.enabled` 配置已移除（语义并入 engine.mode）。
+- Linux 产物必须低 glibc 兼容构建：直接在 ubuntu:24.04 构建（Dockerfile）会要求
+  GLIBC_2.33/2.34/2.38，麒麟V10 SP1(glibc 2.28) 上秒退。正确做法：
+  `docker run --rm -v "$(pwd)":/repo -w /repo/DataModelGov-cpp ubuntu:18.04 bash scripts/build-docker-kylin.sh`
+  产出 build-kylin/bin（server/worker 静态链接 libstdc++/libgcc），
+  distribution.xml 的 Linux fileSet 指向 build-kylin/bin。
+  无 Docker 时可用 zig 交叉编译（本机已验证，产物 GLIBC≤2.17、零 GLIBCXX 依赖）：
+  1) zig 0.13 Windows 版解压至 /tmp/zigtool，`DataModelGov-cpp/cmake/toolchain-zig-kylin.cmake`
+     已配置 cc/c++/ar 包装（`-target x86_64-linux-gnu.2.27`）；
+  2) `cmake -S DataModelGov-cpp -B DataModelGov-cpp/build-kylin -G "MinGW Makefiles"
+     -DCMAKE_MAKE_PROGRAM=<mingw32-make> -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-zig-kylin.cmake
+     -DCMAKE_BUILD_TYPE=Release -DDMG_BUILD_TESTS=OFF`
+  3) `cmake --build DataModelGov-cpp/build-kylin`。
+  注意：server main.cpp 的错误信息拼接在 #else 分支不能留空（clang 对空参数列表报错）。
+- dmg-server 已移植为双平台：`src/server/main.cpp` 顶部平台适配层——Windows 用 winsock2
+  （WSAStartup/closesocket/SO_RCVTIMEO 毫秒）+ `CreateProcess`（日志句柄继承重定向替代
+  fork+freopen）+ `WaitForSingleObject/GetExitCodeProcess`（替代 waitpid WNOHANG）+
+  `GetModuleFileNameA`（替代 /proc/self/exe）+ `_popen`（catalog 代理）+
+  SetConsoleCtrlHandler（Ctrl+C/关窗优雅退出）+ 监听 socket 去 inherit 防泄漏；
+  HTTP 路由、任务文件契约、SSE 流、RunControl 停止文件语义与 Linux 版完全一致。
+  `src/server/CMakeLists.txt` 增加 WIN32 分支（链接 ws2_32）。worker/core 层原有 `_WIN32`
+  分支，Windows 构建输出约定为 `DataModelGov-cpp/build-win`。
+- GTESS 动态库路径：`cpp.gtess-main-library` / `gtess-afo-library` 留空时按
+  `<部署根>/DataModelGov-cpp/bin/<平台>/` → `build/bin/` 顺序解析。

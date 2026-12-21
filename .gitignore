@@ -32,8 +32,16 @@ build/
 ### VS Code ###
 .vscode/
 
+.workbuddy
+.zcode
+.trae-html-share-packages
+.screenshots
+.tmp-r138-media
+backups/
+program/
 logs/
 job/
 project/
 datamodelgov-server/src/main/resources/matlab/
 datamodelgov-server/src/main/resources/programs/
+DataModelGov-cpp

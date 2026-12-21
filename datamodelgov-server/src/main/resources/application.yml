@@ -62,12 +62,15 @@ knife4j:
   enable: false
   production: true
 
+# 引擎配置（engine 只放公共配置/开关；cpp 与 matlab 两段分别对应两种引擎）
+engine:
+  # 引擎唯一开关: matlab | cpp。cpp=工作台建模/AFO/全模式/试车台优先走 dmg-server，不可用回退 MATLAB；
+  # matlab=全走 MATLAB。与平台无关（Windows/Linux 都由它控制）。默认 cpp（目标机零 MATLAB）。
+  mode: cpp
+
 # MATLAB 仿真配置
 matlab:
   engine:
-    # true：用 MATLAB Engine API 驱动仿真（实时曲线 + 真实暂停/恢复/停止）
-    # false：禁用引擎，仿真任务将直接标记 FAILED（不再回退到 matlab -batch）
-    enabled: true
     # MATLAB 安装根目录（如 C:\Program Files\MATLAB\R2019b）。
     # 留空则按 MATLAB_ROOT 环境变量 → PATH 中的 matlab.exe → Program Files\MATLAB 下最新版本 顺序自动探测。
     # 服务启动时会用 JNA 把 <matlab.home>/bin/win64 注入到本进程的 DLL 搜索路径，
@@ -75,16 +78,9 @@ matlab:
     home:
     # 引擎池最大并发数（含常驻引擎）。每个引擎是独立 MATLAB 进程，约占 1-2GB 内存。
     # 1：串行（旧行为）；4：最多 4 个仿真并发，第 5 个排队等待。
+    # 注意：引擎池预热仅在 engine.mode=matlab 时进行；mode=cpp 时不预热 MATLAB（C++ 为默认后端）。
     pool-size: 4
-
-# 离线缓存配置
-offline:
-  enabled: true
-  cache-path: ./offline-cache
-
-# 工作台引擎接入配置
-engine:
-  # R06 交付树根。三种取值:
+  # R06 交付树根（原 engine.r06.root）。三种取值:
   # 1) 留空(默认):使用内置交付树 classpath:matlab/delivery,
   #    按 工作区 src/main/resources/matlab/delivery → target/classes → jar 解压 顺序探测;
   # 2) classpath:matlab/delivery :显式指向 classpath(resources/matlab/)中的内置交付树;
@@ -99,6 +95,30 @@ engine:
   # 收养收益不抵脆弱性;机制代码保留,升级 MATLAB 版本后可评估改回 true。
   afo:
     daemon: false
+    # 服务停止时守护处置: quit=随服务关闭(默认); keep=断连保留,下次启动收养热引擎
+    stop-mode: quit
+
+# DataModelGov-cpp 原生引擎（原 dmg-cpp 段；与 matlab 段对应；双平台部署包按运行平台自动选产物）
+cpp:
+  base-url: http://127.0.0.1:18080
+  # 留空按部署根/DataModelGov-cpp → ./DataModelGov-cpp 顺序探测
+  home:
+  start-timeout-sec: 15
+  # 留空按 <home>/bin/<平台>/libgtess_main.{so,dll}、build/bin 产物 解析
+  gtess-main-library:
+  gtess-afo-library:
+  # C++ 引擎程序根目录(programs 层,含 m_program_adaptive_tune/AFO_V_2/C_runtime 等)。
+  # 语义同 matlab.r06.root:相对/绝对磁盘路径均可,配置到交付树根或程序层都会自动向下扫描定位;
+  # 留空回退 matlab.r06.root 配置的交付树(MATLAB 同源配置,一份配置两引擎共用),
+  # 再留空则按项目自包含副本(<workdir>/programs,首次任务时复制)兜底。
+  program-root:
+  # 建模类任务最长等待（默认 6 小时，覆盖飞参整批/自演化）
+  task-timeout-ms: 21600000
+
+# 离线缓存配置
+offline:
+  enabled: true
+  cache-path: ./offline-cache
 
 logging:
   charset:

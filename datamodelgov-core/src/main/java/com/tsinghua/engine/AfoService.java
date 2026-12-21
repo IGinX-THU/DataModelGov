@@ -2,6 +2,9 @@ package com.tsinghua.engine;
 
 import com.mathworks.engine.MatlabEngine;
 import com.tsinghua.auth.util.AuthUtil;
+import com.tsinghua.dmgcpp.DmgCppClient;
+import com.tsinghua.dmgcpp.DmgCppServerManager;
+import com.tsinghua.dmgcpp.DmgCppStatusMapper;
 import com.tsinghua.matlab.MatlabNativeLibrary;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -34,7 +37,7 @@ import java.util.stream.Stream;
  * 状态通道是 outputDir/status.json(每个记录步原子重写)——这两条不走引擎,
  * 因此Java侧运行中只读写文件;prepare/run/save/result/close 才需要引擎feval。
  *
- * 引擎生命周期(守护模式,engine.afo.daemon=true 默认):MATLAB 脱离服务常驻
+ * 引擎生命周期(守护模式,matlab.afo.daemon=true 默认):MATLAB 脱离服务常驻
  * (shareEngine 命名共享+PID 文件),服务重启/升级后 connectMatlab 收养,
  * DLL/函数/编译缓存不重付;会话终态断连保留守护,FAILED 废弃重建。
  * daemon=false 回到旧行为(每会话专用引擎,close 即杀,不占用TC24的共享引擎池)。
@@ -51,12 +54,18 @@ public class AfoService {
     @org.springframework.beans.factory.annotation.Autowired
     private EngineAfoSessionService afoSessionService;
 
+    @Autowired(required = false)
+    private DmgCppClient dmgCppClient;
+
+    @Autowired(required = false)
+    private DmgCppServerManager dmgCppServer;
+
     private final Object sessionLock = new Object();
     private volatile AfoSession session;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
     /** AFO 专属引擎预热(program-run 引擎池同思路;会话独占引擎,常备 1 台)。 */
-    @org.springframework.beans.factory.annotation.Value("${engine.afo.warm-engine:true}")
+    @org.springframework.beans.factory.annotation.Value("${matlab.afo.warm-engine:true}")
     private boolean warmEngineEnabled;
     private volatile MatlabEngine warmEngine;
     /** 预热槽引擎所属项目:null=未绑定冷引擎(任意项目可取);非null=同项目可复用热引擎(DLL/函数已就位) */
@@ -64,10 +73,10 @@ public class AfoService {
     /** 常驻守护开关:默认 false——connectMatlab 按名收养在 R2019b 引擎拉起的共享会话上实测不可靠
      *  (会话存活时仍连接失败,2026-11-23 两次复现),且冷启实测仅 10~15s,收益不抵脆弱性。
      *  机制代码保留,升级 MATLAB 版本后可再评估启用。 */
-    @org.springframework.beans.factory.annotation.Value("${engine.afo.daemon:false}")
+    @org.springframework.beans.factory.annotation.Value("${matlab.afo.daemon:false}")
     private boolean daemonEnabled;
     /** 服务停止时守护处置:quit=随服务关闭(默认);keep=断连保留,下次启动收养热引擎 */
-    @org.springframework.beans.factory.annotation.Value("${engine.afo.stop-mode:quit}")
+    @org.springframework.beans.factory.annotation.Value("${matlab.afo.stop-mode:quit}")
     private String daemonStopMode;
     private final ExecutorService warmExecutor = Executors.newSingleThreadExecutor(
             r -> { Thread t = new Thread(r, "afo-warm-engine"); t.setDaemon(true); return t; });
@@ -111,6 +120,17 @@ public class AfoService {
     private static final String R06_IN_CLASSPATH = "matlab/delivery/programs";
     private static final String AFO_SUBDIR = "programs/AFO_V_2";
 
+    private boolean isDmgCppActive() {
+        return dmgCppClient != null && dmgCppServer != null && dmgCppServer.isAvailable();
+    }
+
+    /** engine.mode 是否为 cpp（单引擎语义：cpp 模式只走 dmg-server，不回退 MATLAB）。 */
+    @org.springframework.beans.factory.annotation.Value("${engine.mode:cpp}")
+    private String cppEngineMode;
+    private boolean isCppEngine() {
+        return "cpp".equalsIgnoreCase(cppEngineMode);
+    }
+
     /** 交付树根可配置解析(engine.r06.root):磁盘路径优先,classpath/内置资源/jar 兜底。 */
     @Autowired(required = false)
     private DeliveryTreeLocator deliveryTree;
@@ -143,6 +163,8 @@ public class AfoService {
         String programDir;
         MatlabEngine engine;
         boolean engineOwned;
+        /** true=本会话由 DataModelGov-cpp dmg-server 执行 */
+        boolean cpp;
     }
 
     @PostConstruct
@@ -150,7 +172,10 @@ public class AfoService {
         log.info("AFO_V_2 多系统联合仿真接入层就绪");
         // 引擎预热(program-run 引擎池同款思路):AFO 会话独占引擎,启动期预启 1 台专属引擎,
         // prepare 直接取用(省 ~100s 冷启动);会话关闭后自动回填
-        if (warmEngineEnabled) {
+        // C++ 引擎启用时跳过 MATLAB 预热,避免目标机无 MATLAB 环境产生无意义失败
+        if (isCppEngine() || isDmgCppActive()) {
+            log.info("AFO 使用 DataModelGov-cpp 引擎(engine.mode=cpp，跳过 MATLAB 预热)");
+        } else if (warmEngineEnabled) {
             if (daemonEnabled) {
                 // 启动即收养/拉起常驻守护(后台执行,用户无感):首次 prepare 免冷启动
                 warmExecutor.submit(() -> {
@@ -170,7 +195,7 @@ public class AfoService {
         livePump.scheduleWithFixedDelay(this::pumpStatusSafely, 1000, 1000, java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
-    /** 服务停止:按 engine.afo.stop-mode 处置常驻守护(quit=随服务关闭,默认;keep=断连保留跨重启)。 */
+    /** 服务停止:按 matlab.afo.stop-mode 处置常驻守护(quit=随服务关闭,默认;keep=断连保留跨重启)。 */
     @javax.annotation.PreDestroy
     public void shutdownAfoDaemon() {
         MatlabEngine eng = warmEngine;
@@ -1110,6 +1135,11 @@ public class AfoService {
             s.createdAt = System.currentTimeMillis();
             s.config = cfg;
             s.initiatorUser = AuthUtil.getCurrentUsername();
+            s.cpp = isCppEngine();
+            if (s.cpp && !isDmgCppActive()) {
+                throw new IOException("engine.mode=cpp 但 dmg-server 未就绪（单引擎模式，不回退 MATLAB）；"
+                        + "请查看 DataModelGov-cpp/logs/dmg-server.log");
+            }
             s.message = "准备AFO程序工作副本";
             session = s;
 
@@ -1138,6 +1168,10 @@ public class AfoService {
     }
 
     private void runPrepare(AfoSession s) {
+        if (s.cpp) {
+            runPrepareCpp(s);
+            return;
+        }
         try {
             File progCopy = ensureAfoSource(s.projectId);
             writeAdapter(s, progCopy);
@@ -1199,6 +1233,44 @@ public class AfoService {
         }
     }
 
+    /** DataModelGov-cpp 准备：把合同文件契约直接交给 dmg-server；C++ worker 落 channels/status/stream。 */
+    private void runPrepareCpp(AfoSession s) {
+        try {
+            // 程序目录:cpp.program-root / matlab.r06.root 配置的 AFO_V_2 优先(共享免复制),
+            // 配置缺失时按项目自包含副本兜底
+            File progCopy = null;
+            File pd = dmgCppServer != null ? dmgCppServer.programDir("AFO_V_2") : null;
+            if (pd != null && new File(pd, "sht_afo_display_channels.csv").isFile()) {
+                progCopy = pd;
+            } else {
+                progCopy = ensureAfoSource(s.projectId);
+            }
+            s.programDir = progCopy.getAbsolutePath();
+            Map<String, Object> cfg = new LinkedHashMap<>();
+            if (s.config != null) cfg.putAll(s.config);
+            cfg.put("sessionId", s.runId);
+            cfg.put("runId", s.runId);
+            cfg.put("engineId", s.engineId);
+            cfg.put("outputDir", s.outputDir.replace('\\', '/'));
+            cfg.put("sourceDir", progCopy.getAbsolutePath().replace('\\', '/'));
+            cfg.put("displayCatalogCsv", new File(progCopy, "sht_afo_display_channels.csv")
+                    .getAbsolutePath().replace('\\', '/'));
+            String afoLib = dmgCppServer.gtessAfoLibrary();
+            if (afoLib != null && !afoLib.isEmpty()) cfg.put("gtessAfoLibraryPath", afoLib.replace('\\', '/'));
+            dmgCppClient.prepareAfo(s.runId, s.outputDir, cfg);
+            s.phase = "READY";
+            s.message = "C++引擎准备完成;可开始运行";
+            log.info("AFO C++ 会话已准备: runId={} workDir={}", s.runId, s.outputDir);
+        } catch (Exception e) {
+            log.error("AFO C++ 准备失败: {}", s.runId, e);
+            s.phase = "FAILED";
+            s.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            s.message = "准备失败";
+        } finally {
+            writeSessionIndex(s);
+        }
+    }
+
     /** 开始运行(阻塞sim,放线程;运行中状态与命令走文件通道)。 */
     public Map<String, Object> run(String projectId) throws IOException {
         AfoSession s = requireSession(projectId, "READY");
@@ -1214,6 +1286,10 @@ public class AfoService {
     }
 
     private void runRun(AfoSession s) {
+        if (s.cpp) {
+            runRunCpp(s);
+            return;
+        }
         try {
             feval(s, "run", s.programDir);
             // 运行结束:取结果JSON供前端历史曲线,再让程序保存Excel/result.mat
@@ -1238,6 +1314,60 @@ public class AfoService {
         } finally {
             closeEngine(s);
             writeSessionIndex(s);
+        }
+    }
+
+    /** C++ 会话在 prepare 阶段已启动 worker；这里只等待 status.json 终态并同步 Java 会话状态。 */
+    private void runRunCpp(AfoSession s) {
+        try {
+            s.phase = "RUNNING";
+            s.message = "C++仿真运行中";
+            writeSessionIndex(s);
+            double duration = 60.0;
+            if (s.config != null) {
+                Object d = s.config.containsKey("durationS") ? s.config.get("durationS") : s.config.get("duration");
+                if (d instanceof Number) duration = ((Number) d).doubleValue();
+            }
+            long deadline = System.currentTimeMillis() + Math.max(60000L, (long) (duration * 1000) + 60000L);
+            Map<String, Object> status = null;
+            while (System.currentTimeMillis() < deadline) {
+                status = readStatusJson(s.outputDir);
+                if (status == null) {
+                    try { status = dmgCppClient.sessionGet(s.runId, "status"); } catch (Exception ignore) { }
+                }
+                String phase = DmgCppStatusMapper.phase(status);
+                if ("ENDED".equals(phase) || "FAILED".equals(phase)) break;
+                Thread.sleep(200);
+            }
+            if (DmgCppStatusMapper.phase(status) == null) {
+                throw new IllegalStateException("C++引擎未产出 status.json，无法确认仿真结果");
+            }
+            s.phase = "FAILED".equals(DmgCppStatusMapper.phase(status)) ? "FAILED" : "ENDED";
+            s.message = "ENDED".equals(s.phase) ? "运行结束;结果已保存" : "运行失败";
+            s.finishedAt = System.currentTimeMillis();
+            logLine("C++仿真结束: phase=" + s.phase);
+        } catch (Exception e) {
+            log.error("AFO C++ 运行失败: {}", s.runId, e);
+            s.phase = "FAILED";
+            s.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            s.message = "运行失败";
+            s.finishedAt = System.currentTimeMillis();
+        } finally {
+            writeSessionIndex(s);
+        }
+    }
+
+    private Map<String, Object> readStatusJson(AfoSession s) {
+        return readStatusJson(s.outputDir);
+    }
+
+    private Map<String, Object> readStatusJson(String dir) {
+        File f = new File(dir, "status.json");
+        if (!f.isFile()) return null;
+        try {
+            return new com.fasterxml.jackson.databind.ObjectMapper().readValue(f, Map.class);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -1372,6 +1502,12 @@ public class AfoService {
     public Map<String, Object> save(String projectId) throws IOException {
         AfoSession s = requireSession(projectId, "ENDED");
         checkOperator(s);
+        if (s.cpp) {
+            Map<String, Object> cppOut = new LinkedHashMap<>();
+            cppOut.put("accepted", true);
+            cppOut.put("note", "C++引擎已在运行结束时保存AFO_results.xlsx/result.json");
+            return cppOut;
+        }
         if (s.engine == null) throw new IllegalStateException("会话引擎已关闭;结果已在运行结束时保存");
         executor.submit(() -> {
             try {
@@ -1400,7 +1536,20 @@ public class AfoService {
         if (!isTerminal(s.phase) && !"READY".equals(s.phase)) {
             throw new IllegalStateException("运行中不能关闭;先结束计算");
         }
-        if (s.engine != null) {
+        if (s.cpp) {
+            try {
+                String sid = readSessionIdentity(s.outputDir);
+                if (sid != null) {
+                    Map<String, Object> cmd = new LinkedHashMap<>();
+                    cmd.put("kind", "close");
+                    cmd.put("sessionId", sid);
+                    cmd.put("runId", s.runId);
+                    dmgCppClient.sessionCommand(sid, "close", cmd);
+                }
+            } catch (Exception e) {
+                log.warn("AFO C++ session close失败(仍关闭会话)", e);
+            }
+        } else if (s.engine != null) {
             try {
                 feval(s, "close", s.programDir);
             } catch (Exception e) {

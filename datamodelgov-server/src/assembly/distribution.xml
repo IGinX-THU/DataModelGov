@@ -77,6 +77,45 @@
             <fileMode>0755</fileMode>
         </fileSet>
 
+        <!-- DataModelGov-cpp 原生引擎：双平台布局 bin/linux + bin/windows，
+             Java 按运行平台自动选择；对应平台产物未编译时该 fileSet 自动跳过 -->
+        <fileSet>
+            <directory>${project.basedir}/../DataModelGov-cpp/build-kylin/bin</directory>
+            <outputDirectory>DataModelGov-cpp/bin/linux</outputDirectory>
+            <includes>
+                <include>dmg-server</include>
+                <include>dmg-worker</include>
+                <include>libgtess_*.so</include>
+            </includes>
+            <fileMode>0755</fileMode>
+        </fileSet>
+        <fileSet>
+            <directory>${project.basedir}/../DataModelGov-cpp/build-win/bin</directory>
+            <outputDirectory>DataModelGov-cpp/bin/windows</outputDirectory>
+            <includes>
+                <include>dmg-server.exe</include>
+                <include>dmg-worker.exe</include>
+                <include>*gtess*.dll</include>
+            </includes>
+            <fileMode>0755</fileMode>
+        </fileSet>
+        <fileSet>
+            <directory>${project.basedir}/../DataModelGov-cpp/build-kylin/lib</directory>
+            <outputDirectory>DataModelGov-cpp/lib/linux</outputDirectory>
+            <includes>
+                <include>libdmg_*.a</include>
+            </includes>
+            <fileMode>0644</fileMode>
+        </fileSet>
+        <fileSet>
+            <directory>${project.basedir}/../DataModelGov-cpp/build-win/lib</directory>
+            <outputDirectory>DataModelGov-cpp/lib/windows</outputDirectory>
+            <includes>
+                <include>*dmg_*.lib</include>
+            </includes>
+            <fileMode>0644</fileMode>
+        </fileSet>
+
         <!-- 文档 -->
         <fileSet>
             <directory>../doc</directory>

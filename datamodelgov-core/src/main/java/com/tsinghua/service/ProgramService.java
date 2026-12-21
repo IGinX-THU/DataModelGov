@@ -82,9 +82,9 @@ public class ProgramService {
     private static final int RUN_STOPPED = 1;
     private static final int RUN_FAILED = 2;
 
-    // 运行期开关：置 false 可禁用引擎（仿真任务将直接 FAILED，不再回退）
-    @Value("${matlab.engine.enabled:true}")
-    private boolean matlabEngineEnabled;
+    // 引擎选择（engine.mode = matlab | cpp）：仅 matlab 模式下创建/预热 MATLAB 引擎池
+    @Value("${engine.mode:cpp}")
+    private String engineMode;
 
     // MATLAB 安装根目录（如 C:\Program Files\MATLAB\R2019b）；留空则自动探测。
     // 服务启动时注入到 MatlabSimulationRunner，用于在进程内加载 MATLAB 原生库，免去手动改 PATH。
@@ -95,9 +95,9 @@ public class ProgramService {
     @Value("${matlab.engine.pool-size:4}")
     private int enginePoolSize;
 
-    /** 引擎模式是否启用(matlab.engine.enabled);供新版工作台状态聚合判断。 */
+    /** 是否 MATLAB 引擎模式(engine.mode=matlab);供新版工作台状态聚合判断。 */
     public boolean isMatlabEngineEnabled() {
-        return matlabEngineEnabled;
+        return "matlab".equalsIgnoreCase(engineMode);
     }
 
     @PostConstruct
@@ -106,9 +106,12 @@ public class ProgramService {
         // 创建引擎池（pool-size 从 yml 读取，默认 4）
         enginePool = new MatlabEnginePool(enginePoolSize, matlabHome);
         log.info("MATLAB 引擎池大小: {}", enginePoolSize);
-        // 引擎模式启用时，随 Spring Boot 启动常驻 MATLAB 引擎（异步，不阻塞启动）
-        if (matlabEngineEnabled) {
+        // engine.mode=matlab 时随 Spring Boot 启动常驻 MATLAB 引擎（异步，不阻塞启动）；
+        // engine.mode=cpp 时 MATLAB 池仅创建不预热（C++ 为默认后端，目标机通常无 MATLAB）
+        if (isMatlabEngineEnabled()) {
             enginePool.init();
+        } else {
+            log.info("engine.mode={}，MATLAB 引擎池不预热", engineMode);
         }
     }
 
@@ -1046,7 +1049,7 @@ public class ProgramService {
 
     /** 是否使用 MATLAB Engine API 驱动仿真（否则任务直接 FAILED，不再回退） */
     private boolean isEngineMode() {
-        if (!matlabEngineEnabled || engineDisabled) return false;
+        if (!isMatlabEngineEnabled() || engineDisabled) return false;
         if (!MatlabSimulationRunner.isApiAvailable()) return false;
         // 引擎池启动失败时拒绝运行；启动中或已就绪都走引擎模式（borrow 会等待就绪）
         if (enginePool.isFailed()) {
@@ -1065,9 +1068,9 @@ public class ProgramService {
     /** MATLAB 引擎状态（供前端 footer 显示） */
     public Result<Map<String, Object>> getEngineStatus() {
         Map<String, Object> data = new HashMap<>();
-        if (!matlabEngineEnabled) {
+        if (!isMatlabEngineEnabled()) {
             data.put("status", "disabled");
-            data.put("message", "[MATLAB] 引擎模式未启用（matlab.engine.enabled=false）");
+            data.put("message", "[MATLAB] engine.mode=cpp，MATLAB 引擎池未预热（仅 engine.mode=matlab 时预热）");
         } else if (engineDisabled) {
             data.put("status", "disabled");
             data.put("message", "[MATLAB] 引擎运行期不可用，仿真无法运行（已禁用，不再回退）");

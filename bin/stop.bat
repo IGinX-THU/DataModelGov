@@ -33,6 +33,15 @@ echo Please wait a few seconds for application to shut down
 REM Wait and verify
 timeout /t 3 /nobreak >nul
 
+REM ===== Stop dmg-server (Java @PreDestroy 优先；taskkill /f 强杀时兜底；双平台布局 bin/windows) =====
+if exist "%~dp0..\DataModelGov-cpp\bin\windows\dmg-server.exe" (
+    echo Stopping dmg-server...
+    taskkill /im dmg-server.exe /f /t >nul 2>&1
+) else if exist "%~dp0..\DataModelGov-cpp\bin\dmg-server.exe" (
+    echo Stopping dmg-server...
+    taskkill /im dmg-server.exe /f /t >nul 2>&1
+)
+
 REM ===== Stop MATLAB daemon engines (follow application lifecycle) =====
 set "RUN_DIR=%~dp0..\run"
 if exist "%RUN_DIR%\matlab-daemon-*.pid" (

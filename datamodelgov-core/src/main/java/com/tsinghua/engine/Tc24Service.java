@@ -1,5 +1,8 @@
 package com.tsinghua.engine;
 
+import com.tsinghua.dmgcpp.DmgCppServerManager;
+import com.tsinghua.dmgcpp.ModelingRunnerFactory;
+import com.tsinghua.dmgcpp.ModelingTaskRunner;
 import com.tsinghua.matlab.MatlabEnginePool;
 import com.tsinghua.util.MojibakeUtil;
 import com.tsinghua.util.UqDiagnostics;
@@ -50,12 +53,12 @@ public class Tc24Service {
     @Value("${matlab.engine.pool-size:4}")
     private int poolSize;
 
-    @Value("${matlab.engine.enabled:true}")
-    private boolean engineEnabled;
+    @Value("${engine.mode:cpp}")
+    private String engineMode;
 
     private final EngineProjectStore store;
     private final ExecutorService executor = Executors.newFixedThreadPool(2);
-    private final Map<String, MatlabFunctionRunner> running = new ConcurrentHashMap<>();
+    private final Map<String, ModelingTaskRunner> running = new ConcurrentHashMap<>();
     /** 每任务运行代数:受理停止即落终态后允许立刻重新发起,旧执行按代数识别自己已过期,不再写回状态 */
     private final Map<String, java.util.concurrent.atomic.AtomicLong> runGens = new ConcurrentHashMap<>();
     private final Map<String, List<String>> logBuffers = new ConcurrentHashMap<>();
@@ -69,13 +72,18 @@ public class Tc24Service {
 
     @PostConstruct
     void init() {
-        if (engineEnabled) {
+        // C++ 引擎已就绪时跳过 MATLAB 引擎池预热，目标机零 MATLAB 也能启动建模服务。
+        if (dmgCppServer != null && dmgCppServer.isAvailable()) {
+            log.info("TC24 接入层使用 DataModelGov-cpp 引擎，跳过 MATLAB 引擎池预热");
+            return;
+        }
+        if ("matlab".equalsIgnoreCase(engineMode)) {
             enginePool = new MatlabEnginePool(poolSize, matlabHome);
             // 预热:启动常驻引擎(旧版程序预热已移除,新版辨识/UQ首次执行不再现启MATLAB)
             enginePool.init();
             log.info("TC24 接入层 MATLAB 引擎池已创建并预热(常驻1引擎): poolSize={}", poolSize);
         } else {
-            log.info("MATLAB 引擎被禁用(matlab.engine.enabled=false),TC24 任务将直接失败");
+            log.info("engine.mode={}，MATLAB 引擎池不预热(C++ 引擎为默认后端)", engineMode);
         }
     }
 
@@ -89,6 +97,12 @@ public class Tc24Service {
     /** 交付树根可配置解析(engine.r06.root):磁盘路径优先,classpath/内置资源/jar 兜底。 */
     @Autowired(required = false)
     private DeliveryTreeLocator deliveryTree;
+
+    @Autowired
+    private ModelingRunnerFactory modelingRunnerFactory;
+
+    @Autowired(required = false)
+    private DmgCppServerManager dmgCppServer;
 
     /** 交付树 programs 层 classpath 基准(配置 classpath 模式时跟随配置)。 */
     private String r06ProgramsBase() {
@@ -237,7 +251,7 @@ public class Tc24Service {
         logBuffers.put(key, new ArrayList<>());
 
         executor.submit(() -> {
-            MatlabFunctionRunner runner = null;
+            ModelingTaskRunner runner = null;
             try {
                 File programCopy = ensureTc24Source(task.getProjectId());
                 File workDir = store.taskWorkDir(task.getProjectId(), task.getId());
@@ -261,7 +275,7 @@ public class Tc24Service {
                 store.saveTask(t);
                 emitLog(key, "调用 Start_TC24_00_Offline, route=" + task.getRoute());
 
-                runner = new MatlabFunctionRunner(adapterDir, "dmg_tc24_task",
+                runner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_task",
                         new Object[]{configFile.getAbsolutePath()},
                         new File(workDir, "run.log"), enginePool,
                         new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -385,7 +399,7 @@ public class Tc24Service {
             if (t == null) return false;
             String uqStatus = t.getUqStatus();
             if (!"EXECUTING".equals(uqStatus) && !"PREPARING".equals(uqStatus)) return false;
-            MatlabFunctionRunner runner = running.get(taskId + ":uq");
+            ModelingTaskRunner runner = running.get(taskId + ":uq");
             if (runner != null) {
                 runner.requestCancel();
                 emitLog(taskId, "已请求取消UQ评估;程序将在最近检查点退出");
@@ -455,6 +469,23 @@ public class Tc24Service {
                 File adapterDir = new File(workDir, "adapter");
                 if (!adapterDir.exists() && !adapterDir.mkdirs()) throw new IOException("无法创建适配器目录");
 
+                // C++ 引擎模式:直接按 RunControl 契约写 {outputDirectory}/run_control/stop_request.json,
+                // 运行中的 C++ 辨识在最近安全点保存检查点后协同退出;无需 MATLAB 适配器。
+                if (modelingRunnerFactory.cppActive()) {
+                    File ctrl = new File(outputDir, "run_control");
+                    if (!ctrl.exists() && !ctrl.mkdirs()) throw new IOException("无法创建运行控制目录: " + ctrl);
+                    Map<String, Object> req = new LinkedHashMap<>();
+                    req.put("requestedAt", java.time.Instant.now().toString());
+                    req.put("reason", "operator_stop");
+                    File f = new File(ctrl, "stop_request.json");
+                    File tmp = new File(ctrl, "stop_request.json.tmp");
+                    com.fasterxml.jackson.databind.ObjectMapper som = new com.fasterxml.jackson.databind.ObjectMapper();
+                    Files.write(tmp.toPath(), som.writeValueAsBytes(req));
+                    Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    emitLog(taskId, "安全停止请求已写入C++运行控制目录: " + f.getAbsolutePath());
+                    return;
+                }
+
                 StringBuilder m = new StringBuilder();
                 m.append("function r = dmg_tc24_stop(configFile)\n");
                 m.append("c = jsondecode(fileread(configFile));\n");
@@ -475,7 +506,7 @@ public class Tc24Service {
                 Files.write(configFile.toPath(),
                         stopOm.writerWithDefaultPrettyPrinter().writeValueAsBytes(cfg));
 
-                MatlabFunctionRunner stopRunner = new MatlabFunctionRunner(adapterDir, "dmg_tc24_stop",
+                ModelingTaskRunner stopRunner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_stop",
                         new Object[]{configFile.getAbsolutePath()},
                         new File(workDir, "stop.log"), enginePool,
                         new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -576,12 +607,51 @@ public class Tc24Service {
         if (isF34MethodDDelivery(excel)) {
             return runF34DReadAdapter(excel.getAbsolutePath(), out, errorOut, projectId) ? out : null;
         }
-        // TC27 UQ交付(tc27_uq_*/tc27_deterministic_*):Manifest结构与TC24不同,须用TC27专用读取器
+        // TC27 UQ交付(tc27_uq_*/tc27_deterministic_*):Manifest结构与TC24不同,须用TC27专用读取器。
+        // 零MATLAB:Java POI 直读(零引擎依赖)优先,失败回退 MATLAB 适配器。
         String name = excel.getName().toLowerCase();
-        if (name.startsWith("tc27_uq_") || name.startsWith("tc27_deterministic_")) {
+        if (name.startsWith("tc27_uq_") || name.startsWith("tc27_deterministic_")
+                || Tc27DeliveryDetailReader.isTc27Delivery(excel)) {
+            if (Tc27DeliveryDetailReader.read(excel, out, errorOut)) return out;
+            log.warn("TC27交付POI回读失败,回退MATLAB适配器: {} ({})", excel, errorOut);
+            if (errorOut != null) errorOut.setLength(0);
             return runTc27ReadAdapter(excel.getAbsolutePath(), out, projectId, errorOut) ? out : null;
         }
+        // TC24 C++ UQ交付(posterior_*.xlsx):C++ 任务在 run 目录写有 <runId>_dmg_uq_detail.json
+        // (含 parameterTable),直接取用,零引擎依赖;不存在再走 MATLAB 适配器。
+        if (name.startsWith("posterior_") || name.startsWith("2p4_")) {
+            File cppDetail = findSiblingUqDetail(excel);
+            if (cppDetail != null) {
+                try {
+                    File parent = out.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    Files.copy(cppDetail.toPath(), out.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    return out;
+                } catch (IOException ce) {
+                    log.warn("C++ UQ明细JSON复用失败,回退MATLAB适配器: {}", ce.getMessage());
+                }
+            }
+        }
         return runReadAdapter(excel.getAbsolutePath(), out, null, projectId, errorOut) ? out : null;
+    }
+
+    /** 查找 C++ UQ 任务写出的明细 JSON(交付Excel的父目录与祖父目录下 <runId>_dmg_uq_detail.json)。 */
+    private File findSiblingUqDetail(File excel) {
+        File dir = excel.getParentFile();
+        String suffix = "_dmg_uq_detail.json";
+        for (int up = 0; up < 2 && dir != null; up++) {
+            File[] list = dir.listFiles((d, fn) -> fn.endsWith(suffix));
+            if (list != null && list.length > 0) {
+                File best = list[0];
+                for (File f : list) {
+                    if (f.lastModified() > best.lastModified()) best = f;
+                }
+                return best;
+            }
+            dir = dir.getParentFile();
+        }
+        return null;
     }
 
     /** F34局部D交付探测:xlsx 的 sheet 名同时含 LocalDistribution/ParameterDictionary/ShapeNodeMap
@@ -671,7 +741,7 @@ public class Tc24Service {
             com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
             om.configure(com.fasterxml.jackson.core.JsonGenerator.Feature.ESCAPE_NON_ASCII, true);
             Files.write(configFile.toPath(), om.writerWithDefaultPrettyPrinter().writeValueAsBytes(cfg));
-            MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_f34_d_read",
+            ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_f34_d_read",
                     new Object[]{configFile.getAbsolutePath()},
                     new File(adapterDir, "f34-read.log"), enginePool,
                     new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -761,7 +831,7 @@ public class Tc24Service {
                     new com.fasterxml.jackson.databind.ObjectMapper()
                             .writerWithDefaultPrettyPrinter().writeValueAsBytes(cfg));
 
-            MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_tc24_read",
+            ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_read",
                     new Object[]{configFile.getAbsolutePath()},
                     new File(adapterDir, "read.log"), enginePool,
                     new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -823,7 +893,7 @@ public class Tc24Service {
 
         final String m = method;
         executor.submit(() -> {
-            MatlabFunctionRunner runner = null;
+            ModelingTaskRunner runner = null;
             try {
                 File programCopy = ensureTc24Source(task.getProjectId());
                 File workDir = store.taskWorkDir(task.getProjectId(), task.getId());
@@ -849,7 +919,7 @@ public class Tc24Service {
                 if (uqCancelPending.remove(key + ":uq") != null) {
                     throw new java.util.concurrent.CancellationException("已在准备阶段取消");
                 }
-                runner = new MatlabFunctionRunner(adapterDir, "dmg_tc24_task",
+                runner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_task",
                         new Object[]{configFile.getAbsolutePath()},
                         new File(workDir, "uq-run.log"), enginePool,
                         new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1017,7 +1087,7 @@ public class Tc24Service {
         final String testPoint = task.getTestFile();
         final String testHistory = task.getHistoryTestFile();
         executor.submit(() -> {
-            MatlabFunctionRunner runner = null;
+            ModelingTaskRunner runner = null;
             try {
                 File programCopy = ensureTc24Source(task.getProjectId());
                 File workDir = store.taskWorkDir(task.getProjectId(), key);
@@ -1077,7 +1147,7 @@ public class Tc24Service {
                 if (uqCancelPending.remove(key + ":uq") != null) {
                     throw new java.util.concurrent.CancellationException("已在准备阶段取消");
                 }
-                runner = new MatlabFunctionRunner(adapterDir, "dmg_tc27_uq_task",
+                runner = modelingRunnerFactory.create(adapterDir, "dmg_tc27_uq_task",
                         new Object[]{configFile.getAbsolutePath()},
                         new File(workDir, "tc27-uq-run.log"), enginePool,
                         new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1174,7 +1244,7 @@ public class Tc24Service {
      * 则用 Java 绝对路径预加载依赖 DLL 后重试一次。正常路径优先,只在真报错后绕;
      * 不改 MATLAB 源码、不要求生产机装 VC++/UCRT。
      */
-    private Object invokeUqWithDllDetour(MatlabFunctionRunner runner, File adapterDir, File configFile,
+    private Object invokeUqWithDllDetour(ModelingTaskRunner runner, File adapterDir, File configFile,
                                          File workDir, File programCopy, String key, String tag) throws Exception {
         File resultFile = new File(adapterDir, "uq-result.json");
         Object result;
@@ -1205,7 +1275,7 @@ public class Tc24Service {
         }
         emitLog(key, "环境绕路:GTESS.dll/thunk加载失败,已用Java预加载依赖DLL后重试一次");
         logBuffers.put(key, new ArrayList<>());
-        MatlabFunctionRunner r2 = new MatlabFunctionRunner(adapterDir, "dmg_tc24_task",
+        ModelingTaskRunner r2 = modelingRunnerFactory.create(adapterDir, "dmg_tc24_task",
                 new Object[]{configFile.getAbsolutePath()},
                 new File(workDir, "uq-run.log"), enginePool,
                 new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1392,7 +1462,7 @@ public class Tc24Service {
             com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
             om.configure(com.fasterxml.jackson.core.JsonGenerator.Feature.ESCAPE_NON_ASCII, true);
             Files.write(configFile.toPath(), om.writeValueAsBytes(cfg));
-            MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_tc27_read",
+            ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_tc27_read",
                     new Object[]{configFile.getAbsolutePath()},
                     new File(adapterDir, "tc27-read.log"), enginePool,
                     new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1565,7 +1635,7 @@ public class Tc24Service {
 
             emitLog(key, isPrepare ? "调用 Start_TC27_SteadyModelUpdate_01(preview): 只跑05数据准备"
                     : "调用 Start_TC27_SteadyModelUpdate_01(execute): 06稳态调度辨识");
-            MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_tc27_task",
+            ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_tc27_task",
                     new Object[]{cf.getAbsolutePath()},
                     new File(workDir, "tc27-" + action + ".log"), enginePool,
                     new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1849,7 +1919,7 @@ public class Tc24Service {
 
             emitLog(key, isPrepare ? "调用 Start_TC27_TransientModelUpdate_01(preview)"
                     : "调用 Start_TC27_TransientModelUpdate_01(execute)");
-            MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_tc27_transient_task",
+            ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_tc27_transient_task",
                     new Object[]{cf.getAbsolutePath()},
                     new File(workDir, "tc27t-" + action + ".log"), enginePool,
                     new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -2051,7 +2121,7 @@ public class Tc24Service {
                         new com.fasterxml.jackson.databind.ObjectMapper()
                                 .writerWithDefaultPrettyPrinter().writeValueAsBytes(cfg));
 
-                MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_tc24_task",
+                ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_task",
                         new Object[]{configFile.getAbsolutePath()},
                         new File(workDir, "prepare.log"), enginePool,
                         new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -2353,7 +2423,7 @@ public class Tc24Service {
                 new com.fasterxml.jackson.databind.ObjectMapper()
                         .writerWithDefaultPrettyPrinter().writeValueAsBytes(cfg));
 
-        MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, "dmg_tc24_predict",
+        ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_predict",
                 new Object[]{configFile.getAbsolutePath()},
                 new File(outDir.getParentFile(), "predict-" + cond.getId() + ".log"), enginePool,
                 new MatlabFunctionRunner.ProgressCancellationSink() {

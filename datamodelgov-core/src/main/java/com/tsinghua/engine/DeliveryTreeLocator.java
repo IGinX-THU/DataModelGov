@@ -12,7 +12,7 @@ import java.util.Deque;
  * R06 交付树根统一解析(可配置 + 自动扫描)。
  * 内置资源使用固定目录名 resources/matlab/delivery(版本无关,升级时整树覆盖内容即可,不改代码);
  * 外部交付树保留原始版本化目录名(Delivery_V1_...)由自动扫描定位。
- * application.yml: engine.r06.root 支持三种取值:
+ * application.yml: matlab.r06.root 支持三种取值:
  * <pre>
  * 1) 留空(默认):使用内置交付树 classpath:matlab/delivery
  *    (工作区 resources → target/classes → jar 解压 逐级探测,行为与历史版本一致);
@@ -39,7 +39,7 @@ public class DeliveryTreeLocator {
             "programs", "examples", "advanced_C", "docs", "manifests", "tools"
     };
 
-    @Value("${engine.r06.root:}")
+    @Value("${matlab.r06.root:}")
     private String configuredRoot;
 
     /** 扫描结果缓存(key=配置值,避免每次请求遍历磁盘)。 */
@@ -74,7 +74,7 @@ public class DeliveryTreeLocator {
         if (root != null) {
             cachedRoot = root;
             cachedKey = key;
-            log.info("engine.r06.root 交付树根已定位: {} (配置值: {})", root.getAbsolutePath(), key);
+            log.info("matlab.r06.root 交付树根已定位: {} (配置值: {})", root.getAbsolutePath(), key);
         }
         return root;
     }
@@ -83,7 +83,7 @@ public class DeliveryTreeLocator {
     private File locate(String v) {
         File f = new File(v);
         if (!f.isDirectory()) {
-            log.warn("engine.r06.root 配置的路径不存在或不是目录: {}", v);
+            log.warn("matlab.r06.root 配置的路径不存在或不是目录: {}", v);
             return null;
         }
         if (layoutScore(f) > 0) return f; // 本身即交付树根
@@ -111,7 +111,7 @@ public class DeliveryTreeLocator {
             }
         }
         if (best == null) {
-            log.warn("engine.r06.root 配置目录及其下2层内未找到含 programs/examples/advanced_C 布局的交付树: {}", v);
+            log.warn("matlab.r06.root 配置目录及其下2层内未找到含 programs/examples/advanced_C 布局的交付树: {}", v);
         }
         return best;
     }
@@ -135,7 +135,7 @@ public class DeliveryTreeLocator {
                 || new File(root, "AFO_V_2").isDirectory()) return root;
         File p = new File(root, "programs");
         if (p.isDirectory()) return p;
-        log.warn("engine.r06.root 定位的交付树下未找到 programs 层: {}", root.getAbsolutePath());
+        log.warn("matlab.r06.root 定位的交付树下未找到 programs 层: {}", root.getAbsolutePath());
         return null;
     }
 

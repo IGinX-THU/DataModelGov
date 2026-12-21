@@ -1,5 +1,7 @@
 package com.tsinghua.engine;
 
+import com.tsinghua.dmgcpp.ModelingRunnerFactory;
+import com.tsinghua.dmgcpp.ModelingTaskRunner;
 import com.tsinghua.matlab.MatlabFunctionRunner;
 import com.tsinghua.service.ProgramService;
 import com.tsinghua.entity.EngineModelAssetEntity;
@@ -46,8 +48,11 @@ public class F3FlightService {
     @Autowired
     private com.tsinghua.engine.EngineModelRecordService modelRecordService;
 
+    @Autowired
+    private ModelingRunnerFactory modelingRunnerFactory;
+
     private final ExecutorService executor = Executors.newFixedThreadPool(2);
-    private final Map<String, MatlabFunctionRunner> running = new ConcurrentHashMap<>();
+    private final Map<String, ModelingTaskRunner> running = new ConcurrentHashMap<>();
     private final Map<String, List<String>> logBuffers = new ConcurrentHashMap<>();
     /** F3通道(稳态飞参/自演化)UQ日志的SSE订阅;TC24通道在Tc24Service里另有一份,按kind分流。 */
     private final Map<String, SseEmitter> uqLogEmitters = new ConcurrentHashMap<>();
@@ -675,7 +680,7 @@ public class F3FlightService {
             Files.write(cf.toPath(), om.writeValueAsBytes(call));
 
             emitLog(key, "调用 " + (evo ? "Start_Stage4_02_EvolutionTask" : taskFn) + " (action=" + action + ")");
-            MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, evo ? "dmg_evolution_task" : "dmg_f3_task",
+            ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, evo ? "dmg_evolution_task" : "dmg_f3_task",
                     new Object[]{cf.getAbsolutePath()},
                     new File(workDir, subDir + "-" + action + ".log"), programService.enginePool(),
                     new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1374,7 +1379,7 @@ public class F3FlightService {
         com.fasterxml.jackson.databind.ObjectMapper om = new com.fasterxml.jackson.databind.ObjectMapper();
         om.configure(com.fasterxml.jackson.core.JsonGenerator.Feature.ESCAPE_NON_ASCII, true);
         Files.write(cf.toPath(), om.writeValueAsBytes(call));
-        MatlabFunctionRunner runner = new MatlabFunctionRunner(adapterDir, fn,
+        ModelingTaskRunner runner = modelingRunnerFactory.create(adapterDir, fn,
                 new Object[]{cf.getAbsolutePath()},
                 new File(adapterDir, tag + ".log"), programService.enginePool(),
                 new MatlabFunctionRunner.ProgressCancellationSink() {
@@ -1395,7 +1400,7 @@ public class F3FlightService {
     /** F3通道UQ协作取消(自演化/稳态飞参共用):请求MATLAB侧安全取消,结果作废不落盘。 */
     public boolean stopEvolutionUq(EngineModels.ModelingTask task) {
         final String key = task.getId();
-        MatlabFunctionRunner runner = running.get(key + ":uq");
+        ModelingTaskRunner runner = running.get(key + ":uq");
         if (runner == null) {
             // 陈旧状态对账:服务重启/异常退出后 running 登记丢失,uqStatus 仍停在执行态,
             // 前端永远显示执行中且「请求安全暂停」无效——重置为失败态放行重新发起。

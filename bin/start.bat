@@ -13,6 +13,15 @@ echo ==========================================
 REM Get script directory and go to parent directory
 cd /d "%~dp0.."
 
+REM 启动前清理残留引擎：上次 Java 强杀时 @PreDestroy 未执行，dmg-server 会占住 18080
+tasklist /fi "imagename eq dmg-server.exe" | find /i "dmg-server.exe" >nul 2>&1
+if not errorlevel 1 (
+    echo Stopping stale dmg-server/dmg-worker from previous run...
+    taskkill /f /im dmg-worker.exe >nul 2>&1
+    taskkill /f /im dmg-server.exe >nul 2>&1
+    timeout /t 1 /nobreak >nul
+)
+
 REM Check application JAR
 set APP_JAR=app\datamodelgov-server-1.0.0.jar
 if not exist "%APP_JAR%" (

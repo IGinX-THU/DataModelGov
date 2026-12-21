@@ -91,6 +91,12 @@ public class EngineWorkbenchController {
     @Autowired
     private com.tsinghua.service.ProgramService programService;
 
+    @Autowired(required = false)
+    private com.tsinghua.dmgcpp.DmgCppServerManager dmgCppServer;
+
+    @Autowired(required = false)
+    private com.tsinghua.dmgcpp.DmgCppProperties dmgCppProperties;
+
     @Autowired
     private cn.edu.tsinghua.iginx.session_v2.IginXClient iginxClient;
 
@@ -1345,25 +1351,64 @@ public class EngineWorkbenchController {
                                                   @PathVariable("tid") String tid) {
         try {
             EngineModels.ModelingTask t = store.getTask(pid, tid);
-            if (t == null) return Result.error("任务不存在");
+            boolean archiveMissing = false;
+            if (t == null) {
+                // 任务档案(task.json)缺失但运行记录在档:典型场景是重新部署换了包目录,
+                // <workdir>/job/meta 随旧目录丢失而 IginX 记录跨部署持久。降级为记录摘要视图,
+                // 让"运行记录→打开"可用并明示原因,而不是一句"任务不存在"。
+                t = stubFromRecord(pid, tid);
+                if (t == null) return Result.error("任务不存在");
+                archiveMissing = true;
+            }
             String denied = accessDenied(store.getProject(pid));
             if (denied != null) return Result.error(denied);
             // F3通道UQ陈旧状态对账:服务重启后 uqStatus 停在执行态而 running 登记丢失,
             // 前端会永远显示"执行中"并无限轮询——读取状态时顺手重置为失败态(会话中断)
-            if ("evolution".equals(t.getKind()) || "flight_steady".equals(t.getKind())) {
-                f3FlightService.reconcileStaleUq(t);
-            } else {
-                tc24Service.reconcileStaleUq(t);
+            if (!archiveMissing) {
+                if ("evolution".equals(t.getKind()) || "flight_steady".equals(t.getKind())) {
+                    f3FlightService.reconcileStaleUq(t);
+                } else {
+                    tc24Service.reconcileStaleUq(t);
+                }
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("task", t);
             // F3/自演化任务的运行日志在 F3FlightService 缓冲中,稳态/TC27 在 Tc24Service;按非空取用
-            java.util.List<String> tail = tc24Service.logTail(tid);
+            java.util.List<String> tail = archiveMissing ? new ArrayList<>() : tc24Service.logTail(tid);
             if (tail == null || tail.isEmpty()) tail = f3FlightService.logTail(tid);
             out.put("logTail", tail);
             return Result.success(out);
         } catch (IOException e) {
             return Result.error("读取任务失败: " + e.getMessage());
+        }
+    }
+
+    /**
+     * 任务档案缺失时的运行记录降级视图:从 IginX 运行记录行(engine_task_records)还原任务摘要。
+     * 仅用于展示(状态/时间/最近说明),后续执行类动作会因档案缺失照常报错拦截;记录行也不在档返回 null。
+     */
+    private EngineModels.ModelingTask stubFromRecord(String pid, String tid) {
+        try {
+            com.tsinghua.entity.EngineTaskRecordEntity row = taskRecordService.queryByKey(pid, tid);
+            if (row == null) return null;
+            EngineModels.ModelingTask t = new EngineModels.ModelingTask();
+            t.setId(row.getTaskId());
+            t.setProjectId(pid);
+            t.setKind(row.getKind());
+            t.setName(row.getName());
+            t.setRunId(row.getRunId());
+            t.setStatus(row.getStatus() == null ? EngineModels.ModelingTask.ST_READY : row.getStatus());
+            t.setErrorKind(row.getErrorKind());
+            t.setTransientMode("1".equals(row.getTransientMode()));
+            t.setCreatedAt(row.getCreateTime());
+            t.setStartedAt(row.getStartTime());
+            t.setFinishedAt(row.getEndTime());
+            t.setMessage("任务档案缺失(重新部署或工作目录变更导致);以下为运行记录摘要。"
+                    + (row.getMessage() == null ? "" : " | 最近运行: " + row.getMessage()));
+            return t;
+        } catch (Exception e) {
+            log.warn("运行记录降级读取失败: projectId={} taskId={}", pid, tid, e);
+            return null;
         }
     }
 
@@ -1624,9 +1669,24 @@ public class EngineWorkbenchController {
      */
     private Map<String, Object> aggregateEngineStatus() {
         Map<String, Object> data = new LinkedHashMap<>();
+        // C++ 原生引擎(dmg-server)优先:零 MATLAB 目标机的实际执行后端
+        if (dmgCppProperties != null && dmgCppProperties.isEnabled()
+                && dmgCppServer != null && dmgCppServer.isAvailable()) {
+            data.put("status", "ready");
+            data.put("message", "[C++] 原生引擎(dmg-server)已就绪");
+            data.put("backend", "dmg-cpp");
+            return data;
+        }
+        if (dmgCppProperties != null && dmgCppProperties.isEnabled()
+                && dmgCppServer != null && !dmgCppServer.isAvailable()) {
+            data.put("status", "failed");
+            data.put("message", "[C++] dmg-server 未就绪(engine.mode=cpp);仿真不可用,请检查 dmg-server 进程");
+            data.put("backend", "dmg-cpp");
+            return data;
+        }
         if (!programService.isMatlabEngineEnabled()) {
             data.put("status", "disabled");
-            data.put("message", "[MATLAB] 引擎模式未启用（matlab.engine.enabled=false）");
+            data.put("message", "[C++] engine.mode=cpp；MATLAB 引擎池未预热（仅 engine.mode=matlab 时预热）");
             return data;
         }
         List<com.tsinghua.matlab.MatlabEnginePool> pools = new ArrayList<>();
