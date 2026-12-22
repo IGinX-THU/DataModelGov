@@ -637,6 +637,12 @@ public class Tc24Service {
         if (F3DeliveryDetailReader.isR1Delivery(excel)) {
             return F3DeliveryDetailReader.read(excel, out, errorOut, null) ? out : null;
         }
+        // C++ F-07-F3 UQ 交付(3p4_r1_uq_delivery*.xlsx):ParameterSummary 是
+        // SHT_F34_R1_DELIVERY_V1 的 mean/std/q025/q50/q975 列,不是 MATLAB 的 method_c_* 列。
+        // 走专用 POI 直读,避免落到 dmg_tc24_read / MATLAB 适配器(engine.mode=cpp 时必然失败)。
+        if (F3DeliveryDetailReader.isCppR1Delivery(excel)) {
+            return F3DeliveryDetailReader.read(excel, out, errorOut, null) ? out : null;
+        }
         // 兼容旧探测(workbook.xml含LocalDistribution组合但POI列探测未命中)
         if (isF34MethodDDelivery(excel)) {
             return runF34DReadAdapter(excel.getAbsolutePath(), out, errorOut, projectId) ? out : null;

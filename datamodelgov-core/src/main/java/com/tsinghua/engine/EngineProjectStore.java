@@ -552,14 +552,24 @@ public class EngineProjectStore {
         return new File(projectDir(projectId), "models/" + modelId + ".json");
     }
 
+    /** 读取模型成果 JSON 全文(供关系表 archiveJson 回填);文件不存在返回 null。 */
+    public String modelArchiveJson(String projectId, String modelId) throws IOException {
+        File f = modelFile(projectId, modelId);
+        if (!f.isFile()) return null;
+        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    }
+
     public ModelAsset saveModel(ModelAsset m) throws IOException {
         if (m.getId() == null || m.getId().isEmpty()) m.setId(newId());
         if (m.getCreatedAt() == null) m.setCreatedAt(System.currentTimeMillis());
         File dir = new File(projectDir(m.getProjectId()), "models");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建模型目录: " + dir);
-        mapper.writerWithDefaultPrettyPrinter().writeValue(modelFile(m.getProjectId(), m.getId()), m);
+        // 一次序列化同时用于本地落盘与 IginX 行 archiveJson,保证两处内容完全一致;
+        // 查询(详情/比较/预测/清单)直接用关系表归档字段,不必再回读 models/*.json。
+        String archiveJson = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(m);
+        Files.write(modelFile(m.getProjectId(), m.getId()).toPath(), archiveJson.getBytes(StandardCharsets.UTF_8));
         try {
-            modelRecordService.upsertFromModel(m); // 模型成果清单(IginX)同步,失败仅告警
+            modelRecordService.upsertFromModel(m, archiveJson); // 模型成果清单(IginX)同步,失败仅告警
         } catch (Exception e) {
             log.warn("模型成果清单同步失败: model={}", m.getId(), e);
         }

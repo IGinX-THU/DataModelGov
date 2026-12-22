@@ -563,7 +563,10 @@ public class EngineWorkbenchController {
         String denied = projectReadDenied(pid);
         if (denied != null) return Result.error(denied);
         backfillModels(pid);
-        return Result.success(modelRecordService.queryList(pid, pageNum, pageSize));
+        List<com.tsinghua.entity.EngineModelAssetEntity> rows = modelRecordService.queryList(pid, pageNum, pageSize);
+        // IginX 清单查询失败/为空时以本地 models/*.json 兜底(文件为事实源),避免"已保存却看不到"
+        if (rows.isEmpty()) rows = localModelRows(pid, pageNum, pageSize);
+        return Result.success(rows);
     }
 
     @ApiOperation("模型成果总数(SQL)")
@@ -573,15 +576,60 @@ public class EngineWorkbenchController {
         String denied = projectReadDenied(pid);
         if (denied != null) return Result.error(denied);
         backfillModels(pid);
-        return Result.success(modelRecordService.countList(pid));
+        long n = modelRecordService.countList(pid);
+        if (n == 0) {
+            try { n = store.listModels(pid).size(); }
+            catch (Exception e) { log.warn("模型成果文件计数兜底失败: projectId={}", pid, e); }
+        }
+        return Result.success(n);
     }
 
+    /** 模型成果清单回填:按自然键补齐"本地已有、IginX 缺行"的成果。
+     *  原实现只在 count==0 时整体回填;一旦清单里已有任意一行(例如导入过一份模型),
+     *  新登记成果若 IginX 同步失败就永远不被补齐,页面显示"暂无模型成果"。
+     *  文件 models/*.json 为事实源,每次清单查询做一次差集补齐,幂等且只补缺行。 */
     private void backfillModels(String pid) {
         try {
-            if (modelRecordService.countList(pid) > 0) return;
-            for (EngineModels.ModelAsset m : store.listModels(pid)) modelRecordService.upsertFromModel(m);
+            java.util.Set<String> known = new java.util.HashSet<>();
+            for (com.tsinghua.entity.EngineModelAssetEntity row : modelRecordService.queryAll(pid)) {
+                if (row.getModelId() != null) known.add(row.getModelId());
+            }
+            for (EngineModels.ModelAsset m : store.listModels(pid)) {
+                if (m.getId() != null && !known.contains(m.getId())) {
+                    // 回填也把 models/*.json 全文写进 archiveJson,后续查询直接读关系表字段
+                    modelRecordService.upsertFromModel(m, store.modelArchiveJson(pid, m.getId()));
+                }
+            }
         } catch (Exception e) {
             log.warn("模型成果清单回填失败: projectId={}", pid, e);
+        }
+    }
+
+    /** IginX 清单不可用/为空时的文件兜底:models/*.json 按登记时间倒序分页,字段与清单实体同形。 */
+    private List<com.tsinghua.entity.EngineModelAssetEntity> localModelRows(String pid, Integer pageNum, Integer pageSize) {
+        List<com.tsinghua.entity.EngineModelAssetEntity> out = new ArrayList<>();
+        try {
+            for (EngineModels.ModelAsset m : store.listModels(pid)) {
+                Long ts = m.getCreatedAt() == null ? 0L : m.getCreatedAt();
+                out.add(new com.tsinghua.entity.EngineModelAssetEntity()
+                        .setId(ts).setCreateTime(ts)
+                        .setProjectId(m.getProjectId()).setModelId(m.getId()).setTaskId(m.getTaskId())
+                        .setName(m.getName()).setSourceBusiness(m.getSourceBusiness()).setStage(m.getStage())
+                        .setRoute(m.getRoute()).setResultStatus(m.getResultStatus()).setEngineId(m.getEngineId())
+                        .setParentModelId(m.getParentModelId())
+                        .setUqCount(m.getUqRecordIds() == null ? 0 : m.getUqRecordIds().size())
+                        .setDeliveryFile(m.getDeliveryWorkbookFile()));
+            }
+            out.sort(Comparator.comparing(com.tsinghua.entity.EngineModelAssetEntity::getCreateTime,
+                    Comparator.nullsLast(Comparator.reverseOrder())));
+            int pn = Math.max(1, pageNum == null ? 1 : pageNum);
+            int ps = Math.max(1, pageSize == null ? 10 : pageSize);
+            int from = Math.min(out.size(), (pn - 1) * ps);
+            int to = Math.min(out.size(), from + ps);
+            return from < to ? new ArrayList<>(out.subList(from, to)) : new ArrayList<>();
+        } catch (Exception e) {
+            log.warn("模型成果文件兜底失败: projectId={}", pid, e);
+            return out;
         }
     }
 
@@ -1681,6 +1729,8 @@ public class EngineWorkbenchController {
      */
     private Map<String, Object> aggregateEngineStatus() {
         Map<String, Object> data = new LinkedHashMap<>();
+        // 引擎唯一开关(engine.mode=cpp|matlab):前端左下角据此显示实际后端,不再写死 MATLAB R2019b
+        data.put("mode", dmgCppProperties == null ? "cpp" : dmgCppProperties.getEngineMode());
         // C++ 原生引擎(dmg-server)优先:零 MATLAB 目标机的实际执行后端
         if (dmgCppProperties != null && dmgCppProperties.isEnabled()
                 && dmgCppServer != null && dmgCppServer.isAvailable()) {
@@ -2134,11 +2184,64 @@ public class EngineWorkbenchController {
                 t.setResultDetailFile(found.getAbsolutePath());
                 store.saveTask(t);
             }
-            return Result.success(new com.fasterxml.jackson.databind.ObjectMapper()
-                    .readValue(new File(t.getResultDetailFile()), Object.class));
+            Object detail = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readValue(new File(t.getResultDetailFile()), Object.class);
+            if (detail instanceof Map) {
+                normalizeCppPredictionTables((Map<String, Object>) detail);
+            }
+            return Result.success(detail);
         } catch (IOException e) {
             return Result.error("读取结果明细失败: " + e.getMessage());
         }
+    }
+
+    /** C++ 结构化辨识明细的预测表是宽表(每行一工况,列 Np_meas/Np_pred/Np_err...),
+     *  而前端「输出与误差」01-10 逐工况对照期待长表(field/measured/baseline_model/corrected_model)。
+     *  在 /result-detail 返回前做一次只读归一化:宽表→长表,起点逐点值 C++ 未产出时留空不伪造。 */
+    @SuppressWarnings("unchecked")
+    private void normalizeCppPredictionTables(Map<String, Object> detail) {
+        for (String key : new String[]{"predictionTrainingTable", "predictionTestTable"}) {
+            Object v = detail.get(key);
+            if (!(v instanceof List) || ((List<?>) v).isEmpty()) continue;
+            List<?> rows = (List<?>) v;
+            if (!(rows.get(0) instanceof Map)) continue;
+            Map<String, Object> r0 = (Map<String, Object>) rows.get(0);
+            if (r0.containsKey("field") || r0.containsKey("measured")) continue; // 已是 MATLAB 长表
+            List<String> fields = new ArrayList<>();
+            for (String k : r0.keySet()) {
+                if (k.endsWith("_meas")) fields.add(k.substring(0, k.length() - "_meas".length()));
+            }
+            if (fields.isEmpty()) continue;
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Object o : rows) {
+                if (!(o instanceof Map)) continue;
+                Map<String, Object> r = (Map<String, Object>) o;
+                Object pid = r.get("point_id");
+                for (String f : fields) {
+                    Map<String, Object> nr = new LinkedHashMap<>();
+                    nr.put("field", f);
+                    if (pid != null) nr.put("point_id", pid);
+                    Object meas = r.get(f + "_meas"), pred = r.get(f + "_pred"), err = r.get(f + "_err");
+                    nr.put("measured", meas);
+                    nr.put("corrected_model", pred);
+                    nr.put("baseline_model", r.get(f + "_base"));
+                    double m = numOf(meas), p = numOf(pred), e = numOf(err);
+                    if (!Double.isNaN(m) && Math.abs(m) > 1e-12) {
+                        double diff = !Double.isNaN(p) ? p - m : e;
+                        if (!Double.isNaN(diff)) nr.put("corrected_relative_error_pct", diff / Math.abs(m) * 100.0);
+                    }
+                    out.add(nr);
+                }
+            }
+            if (!out.isEmpty()) detail.put(key, out);
+        }
+    }
+
+    private double numOf(Object v) {
+        if (v instanceof Number) return ((Number) v).doubleValue();
+        if (v == null) return Double.NaN;
+        try { return Double.parseDouble(String.valueOf(v).trim()); }
+        catch (Exception e) { return Double.NaN; }
     }
 
     /** C++ 引擎写出的结构化明细回查:{outputDirectory}/{runId}/dmg_result_detail.json。 */
@@ -2699,6 +2802,10 @@ public class EngineWorkbenchController {
         try {
             String denied = accessDenied(store.getProject(pid));
             if (denied != null) return Result.error(denied);
+            // 关系表 archiveJson 已是模型成果全文:直接由字段还原,不再回读 models/*.json;
+            // 旧部署尚无归档行时才回退文件,保证升级平滑。
+            List<EngineModels.ModelAsset> fromArchive = modelRecordService.listModelsFromArchive(pid);
+            if (!fromArchive.isEmpty()) return Result.success(fromArchive);
             return Result.success(store.listModels(pid));
         } catch (IOException e) {
             return Result.error("读取模型成果失败: " + e.getMessage());

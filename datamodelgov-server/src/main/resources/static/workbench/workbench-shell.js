@@ -72,7 +72,7 @@
                         WB().h('div', { class: 'wb-identity-label' }, '当前发动机'),
                         WB().h('div', { class: 'wb-identity-name' }, p.engineId || '—'),
                         WB().h('div', { class: 'wb-identity-meta' }, p.engineDesc || ''),
-                        WB().h('div', { class: 'wb-identity-meta' }, p.matlab || 'MATLAB R2019b'),
+                        WB().h('div', { class: 'wb-identity-meta', 'data-engine-mode': '' }, '引擎后端: 检测中...'),
                         WB().h('div', { class: 'wb-identity-meta' }, '本地运行'))),
                 WB().h('main', { class: 'wb-main' })));
 
@@ -82,14 +82,29 @@
                     class: 'wb-engine-log',
                     style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
                     title: '加载中...'
-                }, 'MATLAB 日志加载中...'),
-                WB().h('span', { class: 'wb-engine-status', style: 'flex-shrink:0' }, 'MATLAB 引擎状态查询中...')));
+                }, '引擎日志加载中...'),
+                WB().h('span', { class: 'wb-engine-status', style: 'flex-shrink:0' }, '引擎状态查询中...')));
             this._startEngineStatusPolling();
+            this._renderEngineBadge();
 
             this.appendChild(app);
             this._app = app;
             const first = cfg.nav.find(n => !n.badge);
             if (first) this._navigate(first.key);
+        }
+
+        /** 左下角引擎后端标识:取后端 engine-status 的 mode(engine.mode=cpp|matlab),不再写死 MATLAB R2019b。 */
+        async _renderEngineBadge() {
+            const el = this._app && this._app.querySelector('[data-engine-mode]');
+            if (!el) return;
+            let mode = '';
+            try {
+                const resp = await window.AppConfig.engineGet('engine-status');
+                mode = resp && resp.data ? String(resp.data.mode || '') : '';
+            } catch (e) { /* 探测失败保持中性提示 */ }
+            if (mode === 'cpp') el.textContent = 'C++ 原生引擎 (engine.mode=cpp)';
+            else if (mode === 'matlab') el.textContent = 'MATLAB R2019b (engine.mode=matlab)';
+            else el.textContent = '引擎后端: 未探测到(engine-status)';
         }
 
         /** 状态栏轮询(单例):MATLAB日志尾(/api/engine/engine-log)+新版接入层引擎状态(/api/engine/engine-status)。
@@ -116,7 +131,7 @@
                     } catch (e) { /* 日志拉取容错 */ }
                 }
                 if (sts.length) {
-                    let msg = 'MATLAB 引擎状态未知';
+                    let msg = '引擎状态未知';
                     try {
                         const resp = await window.AppConfig.engineGet('engine-status');
                         if (resp && (resp.success || resp.code === 200) && resp.data && resp.data.message) msg = resp.data.message;

@@ -2689,6 +2689,13 @@
         function startPolling() {
             stopPolling();
             window.__WB_ENGINE_POLL_UNTIL__ = Date.now() + 40000;
+            // 终态兜底轮询(与SSE并行):SSE 建连失败/服务端未推 chg/窗口门控过期时,
+            // 只要还在运行态就每5s强制拉一次 /status,避免后端已完成而前端永远停在"辨识运行中"。
+            state.statusTimer = setInterval(() => {
+                if (!wbPollActive()) return;
+                window.__WB_ENGINE_POLL_UNTIL__ = Date.now() + 40000;
+                poll();
+            }, 5000);
             // SSE 通知流为主:chg负载直接渲染(不再回拉status);EventSource失败回退5s定时轮询
             try {
                 const cfg0 = window.AppConfig;
@@ -2728,6 +2735,7 @@
         }
         function stopPolling() {
             if (state.timer) { clearInterval(state.timer); state.timer = null; }
+            if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
             if (state.keepalive) { clearInterval(state.keepalive); state.keepalive = null; }
             if (state.es) { try { state.es.close(); } catch (e) { } state.es = null; }
             // 关闭SSE连接

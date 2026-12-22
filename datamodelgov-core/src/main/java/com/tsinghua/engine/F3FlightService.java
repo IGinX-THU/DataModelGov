@@ -903,20 +903,43 @@ public class F3FlightService {
                 if (adapterDir.exists()) deleteDirectory(adapterDir);
                 if (!adapterDir.mkdirs()) throw new IOException("无法创建适配器目录");
                 writeEvolutionAdapter(adapterDir, programCopy);
-                // ① readresult取已交付模型身份;businessIdentity须与模型严格一致(uq_action断言)
-                Map<String, Object> readCall = new LinkedHashMap<>();
-                readCall.put("action", "readresult");
-                readCall.put("resultDirectory", runDir);
-                // read_action合同:readResult必须指定架次
-                readCall.put("sortieId", task.getF3SortieId() == null ? "SORTIE-01" : task.getF3SortieId());
-                readCall.put("resultFile", new File(adapterDir, "uq-read-result.json").getAbsolutePath().replace('\\', '/'));
-                Map<String, Object> read = runEvolutionAdapter(adapterDir, task, key, readCall, "uq-read");
-                Map<String, Object> evo = read.get("evolution") instanceof Map
-                        ? (Map<String, Object>) read.get("evolution") : null;
-                String modelId = evo != null && evo.get("modelId") != null ? evo.get("modelId").toString() : null;
-                String engineId = evo != null && evo.get("engineId") != null ? evo.get("engineId").toString()
-                        : (task.getF3EngineId() == null ? "E-001" : task.getF3EngineId());
-                if (modelId == null) throw new IOException("无法读取已交付模型身份(readresult无modelId)");
+                // ① 取已交付模型身份;businessIdentity须与模型严格一致(uq_action断言)
+                String modelId;
+                String engineId = task.getF3EngineId() == null ? "E-001" : task.getF3EngineId();
+                if (modelingRunnerFactory.cppActive()) {
+                    // C++ 单引擎:F-06/stage4_evolution 未提供 readresult 动作,照 MATLAB 合同调用
+                    // 会落进默认"顺序架次演化"编排,结果里没有 evolution.modelId,报"readresult无modelId"。
+                    // C++ f3_uq 按 sourceWorkbook 计算、不做身份断言,故模型身份直接由本次任务已登记
+                    // 的模型成果档案推导(与 uqRec.modelAssetId 同口径),不再假调 C++ readresult。
+                    modelId = null;
+                    for (EngineModels.ModelAsset ma : store.listModels(task.getProjectId())) {
+                        if (key.equals(ma.getTaskId())) { modelId = ma.getId(); break; }
+                    }
+                    if (modelId == null || modelId.isEmpty()) modelId = task.getParentModelId();
+                    if (modelId == null || modelId.isEmpty()) modelId = task.getRunId();
+                    if (modelId == null || modelId.isEmpty()) modelId = key;
+                    try {
+                        EngineModels.EngineProject p = store.getProject(task.getProjectId());
+                        if (p != null && p.getEngineId() != null && !p.getEngineId().isEmpty()) {
+                            engineId = p.getEngineId();
+                        }
+                    } catch (Exception ignore) { }
+                    emitLog(key, "C++ 自演化UQ: 模型身份取已登记模型成果档案 modelId=" + modelId);
+                } else {
+                    Map<String, Object> readCall = new LinkedHashMap<>();
+                    readCall.put("action", "readresult");
+                    readCall.put("resultDirectory", runDir);
+                    // read_action合同:readResult必须指定架次
+                    readCall.put("sortieId", task.getF3SortieId() == null ? "SORTIE-01" : task.getF3SortieId());
+                    readCall.put("resultFile", new File(adapterDir, "uq-read-result.json").getAbsolutePath().replace('\\', '/'));
+                    Map<String, Object> read = runEvolutionAdapter(adapterDir, task, key, readCall, "uq-read");
+                    Map<String, Object> evo = read.get("evolution") instanceof Map
+                            ? (Map<String, Object>) read.get("evolution") : null;
+                    modelId = evo != null && evo.get("modelId") != null ? evo.get("modelId").toString() : null;
+                    engineId = evo != null && evo.get("engineId") != null ? evo.get("engineId").toString()
+                            : (task.getF3EngineId() == null ? "E-001" : task.getF3EngineId());
+                }
+                if (modelId == null || modelId.isEmpty()) throw new IOException("无法读取已交付模型身份(readresult无modelId)");
                 // ② 组UQ配置并执行 preview→自动窗口→confirm→run
                 Map<String, Object> uq = new LinkedHashMap<>();
                 uq.put("resultDirectory", runDir);

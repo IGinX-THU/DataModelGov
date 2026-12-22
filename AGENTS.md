@@ -210,3 +210,20 @@ java -jar datamodelgov-server\target\datamodelgov-server-1.0.0.jar
   分支，Windows 构建输出约定为 `DataModelGov-cpp/build-win`。
 - GTESS 动态库路径：`cpp.gtess-main-library` / `gtess-afo-library` 留空时按
   `<部署根>/DataModelGov-cpp/bin/<平台>/` → `build/bin/` 顺序解析。
+
+## IginX 关系表与文件档案约定（2026-12-22 起）
+
+- **写入即备份**：入 IginX 关系表时，同时把对应 JSON 档案全文写进该行的
+  `archiveJson` 字段；与本地文件**一次序列化、同写同存**，两处内容完全一致。
+- **查询直接读字段**：清单/详情/比较/预测等查询优先用关系表行（含 `archiveJson`）
+  组装结果，**不再回读本地文件**；仅在归档行缺失（旧部署/回填未完成）或 IginX 故障时
+  才回退文件，且回填缺行时也要带上全文。
+- 已有实现：`EngineTaskRecordEntity.archiveJson`（task.json）、
+  `EngineModelAssetEntity.archiveJson`（models/*.json）；`EngineProjectStore.saveTask/saveModel`
+  一次序列化同时落盘与入表；`upsertFromTask(t, archiveJson)` /
+  `upsertFromModel(m, archiveJson)` 传 null 时保留已有归档，避免阶段行覆写清掉全文；
+  `/models` 全量接口由 `listModelsFromArchive` 从归档还原。
+- 前端左下角引擎标识按 `engine-status` 的 `mode`（`engine.mode=cpp|matlab`）显示，
+  不写死 "MATLAB R2019b"。
+- 辨识页状态同步：SSE 之外保留 5s `/status` 兜底轮询（仅运行态发请求），
+  避免后端已完成而前端永远停在"辨识运行中"。

@@ -6447,7 +6447,7 @@ window.Workbench = (() => {
                 });
                 holder.appendChild(h('div', { style: 'margin-top:12px' },
                     h('div', { class: 'wb-hint', style: 'margin:0 0 4px;display:flex;align-items:center;gap:10px' },
-                        h('span', null, 'MATLAB 运行日志(最近150行,实时刷新)'),
+                        h('span', null, '引擎运行日志(最近150行,实时刷新)'),
                         h('a', { href: 'javascript:void 0', style: 'color:#2e86de;cursor:pointer', onclick: () => { S.ssShowLog = !S.ssShowLog; renderSsStatus(holder); } }, S.ssShowLog ? '收起' : '展开')),
                     pre));
                 if (S._ssLogStick !== false) pre.scrollTop = pre.scrollHeight;
@@ -6461,7 +6461,7 @@ window.Workbench = (() => {
             apiPost('/tasks/' + encodeURIComponent(S.ssTaskId) + '/save-package', { name: '起停模型包-' + S.ssTaskId })
                 .then(r => {
                     if (r && r.code === 200) {
-                        toast('模型包保存已受理;MATLAB引擎启动与导出约需1-3分钟,请留意下方状态', 'info');
+                        toast('模型包保存已受理;引擎汇总导出阶段产物,请留意下方状态', 'info');
                         renderSsStatus(S.ssHolder);
                         savePkgPoll();
                     } else { S._ssSaving = false; toast((r && r.message) || '保存模型包失败', 'error'); }

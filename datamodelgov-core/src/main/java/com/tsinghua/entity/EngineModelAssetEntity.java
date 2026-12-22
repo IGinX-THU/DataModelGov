@@ -77,4 +77,8 @@ public class EngineModelAssetEntity {
     @ApiModelProperty(value = "登记时间(毫秒;行时间戳)")
     @Field(name = "createTime")
     private Long createTime;
+
+    @ApiModelProperty(value = "模型成果 JSON 全文(与 models/*.json 同写同存,查询不再回读文件)")
+    @Field(name = "archiveJson")
+    private String archiveJson;
 }

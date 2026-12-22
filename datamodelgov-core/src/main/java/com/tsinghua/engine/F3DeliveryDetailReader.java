@@ -40,6 +40,17 @@ public final class F3DeliveryDetailReader {
                 || hasHeader(excel, "ParameterSummary", "method_d_map");
     }
 
+    /** 是否 C++ F-07-F3 UQ 交付(3p4_r1_uq_delivery*.xlsx, SHT_F34_R1_DELIVERY_V1):
+     *  ParameterSummary 表头为 parameter_id|point_estimate|mean|std|q025|q50|q975,
+     *  与 MATLAB R031_C 交付的 method_c_mean/method_d_map 列不同,不能共用 readR1。 */
+    public static boolean isCppR1Delivery(File excel) {
+        return hasHeader(excel, "ParameterSummary", "parameter_id")
+                && hasHeader(excel, "ParameterSummary", "mean")
+                && hasHeader(excel, "ParameterSummary", "std")
+                && !hasHeader(excel, "ParameterSummary", "method_c_mean")
+                && !hasHeader(excel, "ParameterSummary", "method_d_map");
+    }
+
     /** 是否 F3 局部D 交付(含 LocalDistribution + ParameterDictionary 且前者有 json_text 列)。 */
     public static boolean isLocalDDelivery(File excel) {
         return hasHeader(excel, "LocalDistribution", "json_text")
@@ -58,6 +69,7 @@ public final class F3DeliveryDetailReader {
         try {
             if (isLocalDDelivery(excel)) return readLocalD(excel, out, errorOut);
             if (isR1Delivery(excel)) return readR1(excel, out, errorOut, method);
+            if (isCppR1Delivery(excel)) return readCppR1(excel, out, errorOut, method);
             fail(errorOut, "不是F3 R1/局部D交付Excel(无ParameterSummary.method_c_*且无LocalDistribution)");
             return false;
         } catch (Exception e) {
@@ -188,6 +200,62 @@ public final class F3DeliveryDetailReader {
                     "局部D高斯近似交付:中位数与q05–q95为局部后验(相对参考中心的修正量空间,"
                             + "q05–q95为边缘95%区间±1.96σ);确定性值=合同参考中心(prior_center);"
                             + "完整局部联合矩见交付Excel的LocalDistribution表。" + interp);
+            return true;
+        }
+    }
+
+    /** C++ F-07-F3 UQ 交付:ParameterSummary 的 mean/std/q025/q50/q975 直接映射后验列,
+     *  ParameterDictionary 补齐参数合同(上下界/分组),零 MATLAB 依赖。 */
+    private static boolean readCppR1(File excel, File out, StringBuilder errorOut, String method) throws Exception {
+        try (InputStream in = Files.newInputStream(excel.toPath());
+             Workbook wb = WorkbookFactory.create(in)) {
+            Sheet ps = wb.getSheet("ParameterSummary");
+            Row hr = ps == null ? null : ps.getRow(0);
+            if (hr == null) { fail(errorOut, "缺少ParameterSummary工作表/表头"); return false; }
+            Map<String, Integer> col = headerMap(hr);
+            Map<String, Object> manifest = readManifest(wb);
+            Sheet pd = wb.getSheet("ParameterDictionary");
+            Map<String, Integer> pdCol = pd != null && pd.getRow(0) != null
+                    ? headerMap(pd.getRow(0)) : new LinkedHashMap<String, Integer>();
+            Map<String, Row> pdById = new LinkedHashMap<>();
+            if (pd != null && pdCol.containsKey("parameter_id")) {
+                for (int r = 1; r <= pd.getLastRowNum(); r++) {
+                    Row row = pd.getRow(r);
+                    if (row == null) continue;
+                    String id = str(row, pdCol, "parameter_id");
+                    if (!id.isEmpty()) pdById.put(id, row);
+                }
+            }
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (int r = 1; r <= ps.getLastRowNum(); r++) {
+                Row row = ps.getRow(r);
+                if (row == null) continue;
+                String id = str(row, col, "parameter_id");
+                if (id.isEmpty()) continue;
+                Row dic = pdById.get(id);
+                Map<String, Object> p = new LinkedHashMap<>();
+                p.put("name", id);
+                p.put("parameter_id", id);
+                String kind = dic == null ? "" : str(dic, pdCol, "kind");
+                p.put("groupKind", kind.isEmpty() ? "constant" : mapKind(kind));
+                p.put("coordinate", dic == null ? null : num(dic, pdCol, "x_node"));
+                p.put("unit", dic == null ? "" : str(dic, pdCol, "unit"));
+                p.put("lowerBound", dic == null ? null : num(dic, pdCol, "lower_bound"));
+                p.put("upperBound", dic == null ? null : num(dic, pdCol, "upper_bound"));
+                p.put("deterministicEstimate", num(row, col, "point_estimate"));
+                p.put("posteriorMean", num(row, col, "mean"));
+                p.put("posteriorMedian", num(row, col, "q50"));
+                p.put("posteriorStd", num(row, col, "std"));
+                p.put("posteriorQ025", num(row, col, "q025"));
+                p.put("posteriorQ975", num(row, col, "q975"));
+                rows.add(p);
+            }
+            if (rows.isEmpty()) { fail(errorOut, "ParameterSummary无有效参数行"); return false; }
+            String m = method;
+            if (m == null || m.trim().isEmpty()) m = firstStr(manifest, "posterior_method", "method");
+            if (m.isEmpty()) m = "C";
+            writeDetail(out, m, manifest, rows,
+                    "C++ F3 R1 后验交付:均值/std/分位数来自ParameterSummary,确定性值=point_estimate;Java POI直读,零MATLAB。");
             return true;
         }
     }

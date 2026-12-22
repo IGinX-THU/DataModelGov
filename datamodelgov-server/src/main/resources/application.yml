@@ -64,8 +64,9 @@ knife4j:
 
 # 引擎配置（engine 只放公共配置/开关；cpp 与 matlab 两段分别对应两种引擎）
 engine:
-  # 引擎唯一开关: matlab | cpp。cpp=工作台建模/AFO/全模式/试车台优先走 dmg-server，不可用回退 MATLAB；
-  # matlab=全走 MATLAB。与平台无关（Windows/Linux 都由它控制）。默认 cpp（目标机零 MATLAB）。
+  # 引擎唯一开关: matlab | cpp。cpp=工作台建模/AFO/全模式/试车台只走 dmg-server，
+  # 未就绪时直接报错（单引擎语义，绝不回退 MATLAB）；matlab=全走 MATLAB。
+  # 与平台无关（Windows/Linux 都由它控制）。默认 cpp（目标机零 MATLAB）。
   mode: cpp
 
 # MATLAB 仿真配置

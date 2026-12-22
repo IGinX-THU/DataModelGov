@@ -1110,7 +1110,9 @@ public class TestbenchService {
             if ("RUNNING".equals(r.phase)) throw new IllegalStateException("保存正在进行中,请稍候");
             r.phase = "RUNNING";
             r.error = null;
-            r.message = "保存模型包: 正在启动MATLAB引擎...";
+            r.message = (r.cpp || isCppEngine())
+                    ? "保存模型包: 正在启动C++引擎..."
+                    : "保存模型包: 正在启动MATLAB引擎...";
             r.finishedAt = null;
         }
         final String pkgName = packageName;
@@ -1128,15 +1130,24 @@ public class TestbenchService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("taskId", taskId);
         out.put("phase", "RUNNING");
-        out.put("note", "保存已受理;MATLAB引擎启动与导出约需1-3分钟,请轮询任务状态");
+        out.put("note", (r.cpp || isCppEngine())
+                ? "保存已受理;C++引擎汇总阶段产物,请轮询任务状态"
+                : "保存已受理;MATLAB引擎启动与导出约需1-3分钟,请轮询任务状态");
         return out;
     }
 
-    /** 保存包执行体(后台线程):引擎启动→写适配器→savepackage→登记模型成果。 */
+    /** 保存包执行体(后台线程):C++ 走 dmg-server F-10/savepackage;MATLAB 走适配器;两者都登记模型成果。 */
     private void doSavePackageWork(String projectId, TaskRun r, String packageName) throws IOException {
         Map<String, Object> out = new LinkedHashMap<>();
         MatlabEngine eng = null;
         try {
+            // 单引擎语义:cpp 模式(或该任务本身由 dmg-cpp 执行)只走 C++ 的 savepackage,
+            // 绝不启动 MATLAB/回退 MATLAB;否则目标机零 MATLAB 时保存必然失败,
+            // store.saveModel 不会执行,模型成果页永远显示"暂无模型成果"。
+            if (r.cpp || isCppEngine()) {
+                doSavePackageCpp(projectId, r, packageName);
+                return;
+            }
             File progCopy = ensureProgramSource(projectId);
             eng = MatlabEngine.startMatlab();
             r.message = "保存模型包: 引擎已启动,写入适配器...";
@@ -1196,6 +1207,70 @@ public class TestbenchService {
         } finally {
             closeEngine(eng);
         }
+    }
+
+    /** C++ 单引擎:提交 F-10/savepackage 汇总阶段产物为起停模型包,再登记模型成果(零 MATLAB)。
+     *  C++ 侧 StartStopService::execute("savepackage") 产出 modeling_summary.xlsx / modeling_package.json;
+     *  汇总工作簿作为 deliveryWorkbookFile 交给 store.saveModel,与 MATLAB 分支共用同一入口,
+     *  本地 models/*.json 与 IginX 清单行同步写入,模型成果页立即可见、可下载、可参与预测。 */
+    private void doSavePackageCpp(String projectId, TaskRun r, String packageName) throws IOException {
+        if (dmgCppClient == null) {
+            throw new IOException("engine.mode=cpp 但 dmg-cpp 客户端未就绪(单引擎模式,不回退 MATLAB)");
+        }
+        File modelDir = fileLibraryModelDir(projectId);
+        File dest = new File(modelDir, "SSPackage-" + r.taskId + "-" + System.currentTimeMillis());
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        if (r.config != null) cfg.putAll(r.config);
+        // 与 runTaskViaDmgCpp 同源:C++ F-10 的阶段产物在 <workdir>/task/report_outputs 下,
+        // savepackage 正是按该目录汇总 modeling_summary.xlsx。
+        cfg.put("taskDirectory", new File(r.taskDirectory, "task").getAbsolutePath().replace('\\', '/'));
+        cfg.put("destinationDirectory", dest.getAbsolutePath().replace('\\', '/'));
+        r.message = "保存模型包: 正在向 dmg-cpp 提交 savepackage...";
+        Map<String, Object> submitted = dmgCppClient.submitTask("F-10", "savepackage", r.taskDirectory, cfg);
+        String jobId = submitted.get("jobId") == null ? null : String.valueOf(submitted.get("jobId"));
+        if (jobId == null || jobId.isEmpty()) throw new IOException("dmg-cpp 未返回 jobId");
+        r.message = "保存模型包: 正在汇总阶段产物...";
+        Map<String, Object> last = dmgCppClient.waitTask(jobId, 10 * 60 * 1000L);
+        String status = last == null ? "" : String.valueOf(last.get("status"));
+        Map<String, Object> saved = dmgCppClient.taskResult(jobId);
+        if (saved == null) saved = new LinkedHashMap<>();
+        if ("FAILED".equalsIgnoreCase(status)
+                || "failed".equalsIgnoreCase(String.valueOf(saved.get("status")))) {
+            throw new IOException("C++ savepackage 失败: " + saved);
+        }
+        String summary = saved.get("summaryExcel") == null ? null : String.valueOf(saved.get("summaryExcel"));
+        if (summary == null || !new File(summary).isFile()) {
+            File guess = new File(dest, "modeling_summary.xlsx");
+            summary = guess.isFile() ? guess.getAbsolutePath() : null;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("saved", saved);
+        out.put("destination", dest.getAbsolutePath());
+        out.put("engine", "cpp");
+        EngineModels.ModelAsset m = new EngineModels.ModelAsset();
+        m.setProjectId(projectId);
+        m.setTaskId(r.taskId);
+        m.setName(packageName != null && !packageName.isEmpty() ? packageName : "起停模型包-" + r.taskId);
+        m.setSourceBusiness("起动停车建模");
+        m.setStage("模型包");
+        m.setRoute("—");
+        m.setDeliveryWorkbookFile(summary);
+        m.setResultStatus("已交付");
+        try {
+            EngineModels.EngineProject p = store.getProject(projectId);
+            if (p != null) m.setEngineId(p.getEngineId());
+        } catch (Exception ignore) { }
+        r.message = "保存模型包: 登记模型成果...";
+        store.saveModel(m); // 本地 models/*.json + IginX 清单同步(模型成果页即由此查询)
+        out.put("modelAssetId", m.getId());
+        out.put("modelName", m.getName());
+        // 落盘到 task-result.json: /tasks/{id}/status 的 result 字段可直接看到目标路径与成果ID
+        Files.write(new File(r.adapterDir, "task-result.json").toPath(),
+                new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsBytes(out));
+        r.phase = "ENDED";
+        r.message = "模型包已保存: " + dest.getAbsolutePath();
+        r.finishedAt = System.currentTimeMillis();
+        log.info("起停模型包保存完成(C++): task={} dest={} model={}", r.taskId, dest.getAbsolutePath(), m.getId());
     }
 
     /** 文件库模型类目录(<workdir>/files/model)。 */
