@@ -271,7 +271,8 @@ public class Tc24Service {
                 }
                 t.setStatus(ModelingTask.ST_RUNNING);
                 t.setStartedAt(System.currentTimeMillis());
-                t.setMessage("MATLAB 辨识执行中");
+                // 引擎无关文案:cpp 模式没有 MATLAB,logTail 里出现 MATLAB 字样会误导(用户明确要求)
+                t.setMessage("系数辨识执行中");
                 store.saveTask(t);
                 emitLog(key, "调用 Start_TC24_00_Offline, route=" + task.getRoute());
 
@@ -330,7 +331,7 @@ public class Tc24Service {
                             store.saveTask(t);
                             emitLog(key, "结果明细已生成(曲线与节点表可浏览)");
                         } else {
-                            emitLog(key, "未找到 result_view.mat,结果明细跳过");
+                            emitLog(key, "未找到 result_view.mat 或 C++ 结构化明细,结果明细跳过");
                         }
                     } catch (Exception re) {
                         emitLog(key, "结果明细生成失败(不影响辨识结果): " + re.getMessage());
@@ -377,6 +378,11 @@ public class Tc24Service {
         if (!"EXECUTING".equals(st) && !"PREPARING".equals(st)) return false;
         if (running.get(taskId + ":uq") != null) return false; // 真在跑,不动
         if (Boolean.TRUE.equals(uqCancelPending.get(taskId + ":uq"))) return false; // 已挂起取消,交给执行线程落终态
+        // 启动保护窗:UQ 受理后先落 PREPARING 再准备程序副本/配置(数十秒),此间 runner 尚未注册;
+        // 若此时 /status 轮询进来,reconcile 会把"真在准备"误判为会话中断。真正的陈旧状态是
+        // 服务重启遗留,uqStartedAt 必在过去;故启动后 10 分钟内的执行态不动。
+        if (task.getUqStartedAt() != null
+                && System.currentTimeMillis() - task.getUqStartedAt() < 10 * 60 * 1000L) return false;
         try {
             EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), taskId);
             if (tk != null && ("EXECUTING".equals(tk.getUqStatus()) || "PREPARING".equals(tk.getUqStatus()))) {
@@ -569,12 +575,24 @@ public class Tc24Service {
      */
     private File readResultDetail(String projectId, File outputDir, String runId, String detailFileName,
                                   String[] fields) throws IOException {
-        File viewMat = new File(new File(outputDir, runId == null ? "" : runId), "result_view.mat");
+        File sessionDir = new File(outputDir, runId == null ? "" : runId);
+        File viewMat = new File(sessionDir, "result_view.mat");
         if (!viewMat.exists()) {
             // 兼容 session.directory 直接落在 outputDir 的情形
             File alt = new File(outputDir, "result_view.mat");
-            if (!alt.exists()) return null;
-            viewMat = alt;
+            if (alt.exists()) {
+                viewMat = alt;
+            } else {
+                // C++ 引擎(arrive from dmg-worker)已直接写出结构化明细 JSON,无需 MATLAB read 适配器。
+                // 字段与 result_view 回读视图同构(节点表/预测表/残差/耗时),直接取用。
+                File cpp = new File(sessionDir, detailFileName);
+                if (!cpp.isFile()) cpp = new File(outputDir, detailFileName);
+                if (cpp.isFile()) {
+                    log.info("复用 C++ 结构化结果明细: {}", cpp);
+                    return cpp;
+                }
+                return null;
+            }
         }
         File out = new File(viewMat.getParentFile(), detailFileName);
         return runReadAdapter(viewMat.getAbsolutePath(), out, fields, projectId, null) ? out : null;
@@ -2109,6 +2127,10 @@ public class Tc24Service {
                         com.tsinghua.matlab.MatlabCharset.bytes(m.toString()));
 
                 Map<String, Object> cfg = new LinkedHashMap<>();
+                // dmg-cpp 侧 DmgCppModelingRunner.resolveFeature 按 cfg.task 分派:
+                // preview -> F-01 preview(返回 conditions),缺省会落到 identify(结果无 conditions),
+                // 导致界面"可复用"却无工况数据、无法进入系数辨识。MATLAB 适配器不读此键,加它无副作用。
+                cfg.put("task", "preview");
                 cfg.put("route", task.getRoute() == null ? "steady" : task.getRoute());
                 cfg.put("trainingFile", abs(task.getTrainingFile()));
                 cfg.put("testFile", task.getTestFile() == null || task.getTestFile().isEmpty()
@@ -2136,7 +2158,13 @@ public class Tc24Service {
                 Object payload = prepPayload(result, new File(adapterDir, "prep-result.json"));
                 applyConditions(t, payload);
                 t.setStatus(EngineModels.ModelingTask.ST_READY);
-                t.setPrepMessage("准备记录 PREP_01 · 数据、配置与运行包一致,可供本次辨识复用。");
+                // 只有真正解析出工况行才标"可复用";引擎结果缺 conditions 时如实提示,
+                // 避免界面显示"可复用"却无数据、也无法进入系数辨识。
+                if (t.getConditions() != null && !t.getConditions().isEmpty()) {
+                    t.setPrepMessage("准备记录 PREP_01 · 数据、配置与运行包一致,可供本次辨识复用。");
+                } else {
+                    t.setPrepMessage("数据准备未返回工况行(引擎结果缺 conditions),请检查训练数据或重新准备数据。");
+                }
                 store.saveTask(t);
                 emitLog(key, "数据准备完成");
             } catch (Exception e) {

@@ -35,7 +35,8 @@ public final class CRuntimeProvisioner {
         return dir != null && dir.isDirectory()
                 && new File(dir, "Turboshaft-TS.mdl").isFile()
                 && new File(dir, "Turboshaft-TS-Split.mdl").isFile()
-                && new File(dir, "x64/Release/GTESS.dll").isFile();
+                && (new File(dir, "x64/Release/GTESS.dll").isFile()
+                    || new File(dir, "x64/Release/GTESS.so").isFile());
     }
 
     /** 从候选路径(通常为 cfg 内各文件/目录路径)向上定位 programs 根。 */

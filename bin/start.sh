@@ -18,7 +18,7 @@ if [ -d "DataModelGov-cpp/bin" ]; then
 fi
 
 # 启动前清理残留引擎：上次 Java 异常退出(kill -9/断电)时 @PreDestroy 未执行，
-# dmg-server 会占住 18080 端口导致新实例 bind 失败；dmg-worker 是 server 子进程连带清理。
+# dmg-server 会占住 18080 端口导致新实例 bind 失败；dmg-worker 是独立进程，需单独清理。
 if [ -d "DataModelGov-cpp/bin" ]; then
     if pgrep -x dmg-server > /dev/null 2>&1 || pgrep -x dmg-worker > /dev/null 2>&1; then
         echo "Stopping stale dmg-server/dmg-worker from previous run..."

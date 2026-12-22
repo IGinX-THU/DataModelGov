@@ -910,9 +910,16 @@ window.Workbench = (() => {
             let curParam = paramNames[0] || '';
             const cmpOpts = colTruth >= 0 ? ['确定性值 + 本次区间', '真值 + 本次区间'] : ['确定性值 + 本次区间：无真值'];
             let curCmp = cmpOpts[0];
-            /* sheet 页签行 + 右上预计/实际(04-15) */
+            /* sheet 页签行 + 右上预计/实际(04-15)
+             * 明细模式(detail.parameterTable)的三个分类页签是固定的业务视图,不随后端Excel
+             * sheetNames 变化——否则某分类无数据时后端回退Excel真实sheet名,页签栏会被替换掉。 */
+            const DETAIL_TABS = ['全部参数', '燃油偏置', '工程补偿与诊断'];
+            const isDetailMode = d.source === 'detail.parameterTable' || d.recordMode === true;
+            const tabList = isDetailMode ? DETAIL_TABS
+                : (Array.isArray(d.sheetNames) && d.sheetNames.length
+                    ? d.sheetNames.filter(x => META_SHEET_BLOCK.indexOf(x) < 0) : [sn || '全部参数']);
             const sheetBar = h('div', { style: 'display:flex;align-items:baseline;gap:18px;max-width:1180px;margin:2px 0 10px;border-bottom:1px solid #e5e7eb;padding-bottom:6px' });
-            (Array.isArray(d.sheetNames) && d.sheetNames.length ? d.sheetNames.filter(x => META_SHEET_BLOCK.indexOf(x) < 0) : [sn || '全部参数']).forEach(sn2 => {
+            tabList.forEach(sn2 => {
                 sheetBar.appendChild(h('span', {
                     style: 'font-size:14px;cursor:pointer;padding:2px 0;' + (sn2 === sn ? 'color:#0e7490;font-weight:700;border-bottom:2px solid #0e7490;' : 'color:#6b7280;'),
                     onclick: () => { if (sn2 !== sn) loadSheet(sn2); }
@@ -921,6 +928,12 @@ window.Workbench = (() => {
             sheetBar.appendChild(h('span', { style: 'flex:1' }));
             sheetBar.appendChild(h('span', { class: 'wb-hint' }, '预计 / 实际: ' + durTxt));
             holder.appendChild(sheetBar);
+            /* 明细模式的空分类:先给出可读提示,保留页签栏供切换,不再回退detail接口渲染成"全部参数" */
+            if (isDetailMode && !rowsAll.length) {
+                holder.appendChild(h('div', { class: 'wb-infobar', style: 'margin:8px 0' },
+                    d.emptyHint || ('本次评估的明细中无「' + (sn || '全部参数') + '」分类的参数区间;可切换其他分类查看。')));
+                return;
+            }
             if (!paramNames.length || colMi < 0) {
                 /* 该sheet无后验列(F34局部D的ParameterDictionary等):回退detail接口取逐参数区间(04-15形态) */
                 if (rec && rec.id) {

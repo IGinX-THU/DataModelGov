@@ -73,18 +73,62 @@ fi
 
 echo "=========================================="
 
-# ===== Stop dmg-server (Java @PreDestroy 优先；这里兜底) =====
-DEPLOY_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-for pid in $(ps aux | grep "[d]mg-server" | awk '{print $2}'); do
-  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-  case "$cmd" in
-    *DataModelGov-cpp*) echo "Stopping dmg-server pid $pid"; kill -TERM "$pid" 2>/dev/null || true ;;
-    *) ;;
-  esac
+# ===== Stop dmg-cpp engine (server + worker) =====
+# Java @PreDestroy 只停 dmg-server；dmg-worker 是 server fork 出来的独立进程，
+# server 被杀后 worker 会残留，必须在这里显式清理，否则下次启动会占端口/资源。
+DEPLOY_ROOT="$(cd .. && pwd)"   # 脚本开头已 cd 到 bin 目录
+
+list_engine_pids() {
+  for name in dmg-worker dmg-server; do
+    if command -v pgrep >/dev/null 2>&1; then
+      pids=$(pgrep -x "$name" 2>/dev/null || true)
+    else
+      pids=""
+    fi
+    if [ -z "$pids" ]; then
+      pids=$(ps -eo pid=,comm= 2>/dev/null | awk -v n="$name" '$2 == n || $2 ~ ("/" n "$") {print $1}')
+    fi
+    if [ -z "$pids" ]; then
+      # 最后兜底：某些 ps 实现（如 Git Bash）只输出完整命令行，且列序不同
+      header=$(ps aux 2>/dev/null | head -1)
+      case "$header" in
+        *PID*PPID*) pidcol=1 ;;   # Git Bash/MSYS: PID PPID PGID ...
+        *)          pidcol=2 ;;   # Linux: USER PID ...
+      esac
+      pids=$(ps aux 2>/dev/null | awk -v n="$name" -v c="$pidcol" \
+             '$0 ~ ("[[:space:]/]" n "([[:space:]]|$)") {print $c}')
+    fi
+    [ -n "$pids" ] && printf '%s\n' "$pids"
+  done
+}
+
+signal_engines() {
+  sig="$1"
+  label="$2"
+  for pid in $(list_engine_pids); do
+    echo "$label pid $pid ($sig)"
+    kill -"$sig" "$pid" 2>/dev/null || true
+  done
+}
+
+signal_engines TERM "Stopping dmg-cpp engine"
+sleep 2
+signal_engines KILL "Force stopping dmg-cpp engine"
+
+# 再确认一次，避免 server 退出前又拉起新 worker
+for pid in $(list_engine_pids); do
+  echo "Force stopping leftover dmg-cpp engine pid $pid (KILL)"
+  kill -KILL "$pid" 2>/dev/null || true
 done
 
+if list_engine_pids | grep -q .; then
+  echo "WARNING: dmg-cpp engine still running: $(list_engine_pids | tr '\n' ' ')"
+else
+  echo "SUCCESS: dmg-cpp engine processes stopped"
+fi
+
 # ===== Stop MATLAB daemon engines (follow application lifecycle) =====
-RUN_DIR="$(cd "$(dirname "$0")/.." && pwd)/run"
+RUN_DIR="$DEPLOY_ROOT/run"
 for f in "$RUN_DIR"/matlab-daemon-*.pid; do
   [ -f "$f" ] || continue
   while read -r pid; do

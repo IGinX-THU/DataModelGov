@@ -81,8 +81,11 @@ public final class DmgCppModelingRunner implements ModelingTaskRunner {
             return "ok";
         }
         if ("FAILED".equalsIgnoreCase(st)) {
+            // C++ worker 把异常原因写进 task-result.json 的 error 字段；只报 exitCode=1 无法定位
+            String detail = cppTaskError();
             throw new IOException("dmg-cpp 建模任务失败: feature=" + featureId
-                    + ", job=" + jobId + ", exitCode=" + status.get("exitCode"));
+                    + ", job=" + jobId + ", exitCode=" + status.get("exitCode")
+                    + (detail == null || detail.isEmpty() ? "" : "; C++错误: " + detail));
         }
         progress("dmg-cpp 建模任务完成: " + jobId);
         // 适配器原始返回值在此路径无意义，结果统一从 resultFile 回读（与 MATLAB 路径一致）。
@@ -113,6 +116,16 @@ public final class DmgCppModelingRunner implements ModelingTaskRunner {
                     if (e.getKey() instanceof String && !out.containsKey(e.getKey())) {
                         out.put((String) e.getKey(), e.getValue());
                     }
+                }
+            }
+        }
+        // TC27 UQ 等适配器把业务参数包在 request.options 里，C++ 任务函数只认顶层字段。
+        // 只展开一层 options（不递归 uqConfig 等嵌套对象），避免覆盖显式给出的顶层配置。
+        Object nestedOptions = out.get("options");
+        if (nestedOptions instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) nestedOptions).entrySet()) {
+                if (e.getKey() instanceof String && !out.containsKey(e.getKey())) {
+                    out.put((String) e.getKey(), e.getValue());
                 }
             }
         }
@@ -295,6 +308,25 @@ public final class DmgCppModelingRunner implements ModelingTaskRunner {
                 progress(line);
             }
         }
+    }
+
+    /** 读取 C++ worker 写入 task-result.json 的 error 字段，避免失败信息只剩 exitCode。 */
+    private String cppTaskError() {
+        File[] candidates = new File[]{
+                new File(adapterDir, "adapter/task-result.json"),
+                new File(adapterDir, "task-result.json")};
+        for (File f : candidates) {
+            if (!f.isFile()) continue;
+            try {
+                Map<String, Object> body = new ObjectMapper()
+                        .readValue(f, new TypeReference<Map<String, Object>>() { });
+                String err = str(body.get("error"));
+                if (err != null && !err.isEmpty()) return err;
+            } catch (Exception ignore) {
+                // 结果文件可能尚未写完或不是 JSON，继续找下一个候选
+            }
+        }
+        return null;
     }
 
     private void progress(String message) {

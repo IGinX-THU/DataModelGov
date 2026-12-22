@@ -105,6 +105,15 @@
             <artifactId>commons-compress</artifactId>
             <version>1.26.0</version>
         </dependency>
+        <!-- POI 读 xlsx 经 commons-compress 的 ZipArchiveEntry.setLastModifiedTime 命中
+             org.apache.commons.io.file.attribute.FileTimes(commons-io 2.12+ 才有)。
+             传递链里另一条依赖把 2.11.0 就近选中,导致 UQ 区间表接口 NoClassDefFoundError;
+             显式锁定 2.20.0 消除多版本冲突。 -->
+        <dependency>
+            <groupId>commons-io</groupId>
+            <artifactId>commons-io</artifactId>
+            <version>2.20.0</version>
+        </dependency>
 
         <!-- MATLAB Engine API for Java：用于启动 MATLAB、执行脚本、异步 sim() 仿真、
              暂停/恢复、读取 workspace 数据。

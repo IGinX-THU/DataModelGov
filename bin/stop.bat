@@ -33,12 +33,22 @@ echo Please wait a few seconds for application to shut down
 REM Wait and verify
 timeout /t 3 /nobreak >nul
 
-REM ===== Stop dmg-server (Java @PreDestroy 优先；taskkill /f 强杀时兜底；双平台布局 bin/windows) =====
+REM ===== Stop dmg-cpp engine (server + worker) =====
+REM Java @PreDestroy 只停 dmg-server；dmg-worker 是独立进程，必须显式清理，
+REM 否则下次启动会残留占用端口/资源。
 if exist "%~dp0..\DataModelGov-cpp\bin\windows\dmg-server.exe" (
+    echo Stopping dmg-worker...
+    taskkill /im dmg-worker.exe /f /t >nul 2>&1
     echo Stopping dmg-server...
     taskkill /im dmg-server.exe /f /t >nul 2>&1
 ) else if exist "%~dp0..\DataModelGov-cpp\bin\dmg-server.exe" (
+    echo Stopping dmg-worker...
+    taskkill /im dmg-worker.exe /f /t >nul 2>&1
     echo Stopping dmg-server...
+    taskkill /im dmg-server.exe /f /t >nul 2>&1
+) else (
+    echo Stopping dmg-worker/dmg-server by name...
+    taskkill /im dmg-worker.exe /f /t >nul 2>&1
     taskkill /im dmg-server.exe /f /t >nul 2>&1
 )
 

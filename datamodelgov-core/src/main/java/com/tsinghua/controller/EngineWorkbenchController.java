@@ -459,7 +459,21 @@ public class EngineWorkbenchController {
         String denied = projectReadDenied(pid);
         if (denied != null) return Result.error(denied);
         backfillTaskRecords(pid);
-        return Result.success(taskRecordService.queryList(pid, pageNum, pageSize));
+        // 只展示仍能打开的记录:task.json 档案随重新部署/工作目录变更丢失时,
+        // IginX 记录行虽在但点开必报"任务不存在",直接从列表剔除(与 count 同口径)。
+        List<com.tsinghua.entity.EngineTaskRecordEntity> all = taskRecordService.queryList(pid, null, null);
+        List<com.tsinghua.entity.EngineTaskRecordEntity> live = new ArrayList<>();
+        for (com.tsinghua.entity.EngineTaskRecordEntity row : all) {
+            if (row.getTaskId() == null) continue;
+            try {
+                if (store.getTask(pid, row.getTaskId()) != null) live.add(row);
+            } catch (Exception e) {
+                log.debug("运行记录档案缺失,跳过: {} / {}", pid, row.getTaskId());
+            }
+        }
+        int from = (Math.max(1, pageNum) - 1) * Math.max(1, pageSize);
+        if (from >= live.size()) return Result.success(new ArrayList<>());
+        return Result.success(new ArrayList<>(live.subList(from, Math.min(from + Math.max(1, pageSize), live.size()))));
     }
 
     @ApiOperation("建模任务运行记录总数(SQL,与列表同过滤口径)")
@@ -469,7 +483,15 @@ public class EngineWorkbenchController {
         String denied = projectReadDenied(pid);
         if (denied != null) return Result.error(denied);
         backfillTaskRecords(pid);
-        return Result.success(taskRecordService.countList(pid));
+        // 与 pageRecords 同源:只计档案仍在的记录,避免"列表有行、点开不存在"。
+        long live = 0;
+        for (com.tsinghua.entity.EngineTaskRecordEntity row : taskRecordService.queryList(pid, null, null)) {
+            if (row.getTaskId() == null) continue;
+            try {
+                if (store.getTask(pid, row.getTaskId()) != null) live++;
+            } catch (Exception ignored) { }
+        }
+        return Result.success(live);
     }
 
     /** 存量任务回填:记录表为空而文件任务存在时(如升级部署后首次访问),把文件任务档案同步进记录表;
@@ -1351,30 +1373,20 @@ public class EngineWorkbenchController {
                                                   @PathVariable("tid") String tid) {
         try {
             EngineModels.ModelingTask t = store.getTask(pid, tid);
-            boolean archiveMissing = false;
-            if (t == null) {
-                // 任务档案(task.json)缺失但运行记录在档:典型场景是重新部署换了包目录,
-                // <workdir>/job/meta 随旧目录丢失而 IginX 记录跨部署持久。降级为记录摘要视图,
-                // 让"运行记录→打开"可用并明示原因,而不是一句"任务不存在"。
-                t = stubFromRecord(pid, tid);
-                if (t == null) return Result.error("任务不存在");
-                archiveMissing = true;
-            }
+            if (t == null) return Result.error("任务不存在");
             String denied = accessDenied(store.getProject(pid));
             if (denied != null) return Result.error(denied);
             // F3通道UQ陈旧状态对账:服务重启后 uqStatus 停在执行态而 running 登记丢失,
             // 前端会永远显示"执行中"并无限轮询——读取状态时顺手重置为失败态(会话中断)
-            if (!archiveMissing) {
-                if ("evolution".equals(t.getKind()) || "flight_steady".equals(t.getKind())) {
-                    f3FlightService.reconcileStaleUq(t);
-                } else {
-                    tc24Service.reconcileStaleUq(t);
-                }
+            if ("evolution".equals(t.getKind()) || "flight_steady".equals(t.getKind())) {
+                f3FlightService.reconcileStaleUq(t);
+            } else {
+                tc24Service.reconcileStaleUq(t);
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("task", t);
             // F3/自演化任务的运行日志在 F3FlightService 缓冲中,稳态/TC27 在 Tc24Service;按非空取用
-            java.util.List<String> tail = archiveMissing ? new ArrayList<>() : tc24Service.logTail(tid);
+            java.util.List<String> tail = tc24Service.logTail(tid);
             if (tail == null || tail.isEmpty()) tail = f3FlightService.logTail(tid);
             out.put("logTail", tail);
             return Result.success(out);
@@ -1974,7 +1986,9 @@ public class EngineWorkbenchController {
                 row.add(p.get("deterministicEstimate") == null ? "条件分布传播(未独立抽样)" : "本次抽样");
                 rows.add(row);
             }
-            if (rows.isEmpty()) return null;
+            // 04-15三个页签是稳定的分类视图:某分类本条评估恰好无参数(如方法D无fuel_bias条件样本)
+            // 也必须返回空表+完整sheetNames,不能 return null 回退Excel——否则Excel没有同名sheet,
+            // previewFileMap 会甩出真实sheet名,前端页签栏被替换,表现为"三个tab切换后消失"。
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("sheetNames", java.util.Arrays.asList("全部参数", "燃油偏置", "工程补偿与诊断"));
             out.put("sheet", sh);
@@ -1983,6 +1997,9 @@ public class EngineWorkbenchController {
             out.put("totalRows", rows.size());
             out.put("recordMode", true);
             out.put("source", "detail.parameterTable");
+            if (rows.isEmpty()) {
+                out.put("emptyHint", "本次评估的明细中无「" + sh + "」分类的参数区间;该分类仍保留页签,可切换其他分类查看。");
+            }
             out.put("method", rec.getMethod());
             out.put("runTag", rec.getRunId());
             if (rec.getMessage() != null) out.put("intervalStatus", rec.getMessage());
@@ -2111,13 +2128,33 @@ public class EngineWorkbenchController {
             EngineModels.ModelingTask t = store.getTask(pid, tid);
             if (t == null) return Result.error("任务不存在");
             if (t.getResultDetailFile() == null || !new File(t.getResultDetailFile()).exists()) {
-                return Result.error("结果明细尚未生成;辨识完成后自动生成");
+                // 存量 C++ 任务在修复前没有登记明细文件:按结果目录现查一次并回填,免重跑
+                File found = findCppResultDetail(t);
+                if (found == null) return Result.error("结果明细尚未生成;辨识完成后自动生成");
+                t.setResultDetailFile(found.getAbsolutePath());
+                store.saveTask(t);
             }
             return Result.success(new com.fasterxml.jackson.databind.ObjectMapper()
                     .readValue(new File(t.getResultDetailFile()), Object.class));
         } catch (IOException e) {
             return Result.error("读取结果明细失败: " + e.getMessage());
         }
+    }
+
+    /** C++ 引擎写出的结构化明细回查:{outputDirectory}/{runId}/dmg_result_detail.json。 */
+    private File findCppResultDetail(EngineModels.ModelingTask t) {
+        if (!(t.getResult() instanceof Map)) return null;
+        Map<?, ?> r = (Map<?, ?>) t.getResult();
+        Object od = r.get("outputDirectory");
+        if (od == null || String.valueOf(od).trim().isEmpty()) return null;
+        File dir = new File(String.valueOf(od).trim());
+        Object rid = r.get("runId");
+        if (rid != null && !String.valueOf(rid).trim().isEmpty()) {
+            File f = new File(new File(dir, String.valueOf(rid).trim()), "dmg_result_detail.json");
+            if (f.isFile()) return f;
+        }
+        File flat = new File(dir, "dmg_result_detail.json");
+        return flat.isFile() ? flat : null;
     }
 
     @ApiOperation("F3/自演化运行结果清单(f3_result_manifest.json:收敛/估时/参数量;04组与06组估时与运行包视图数据源)")
@@ -2429,6 +2466,13 @@ public class EngineWorkbenchController {
                     Object ef = ((Map<?, ?>) output).get("excelFile");
                     if (ef != null) excel = String.valueOf(ef);
                 }
+            }
+            // C++ 引擎的结果摘要把交付 Excel 写成顶层 workbook(无 MATLAB output.excelFile 层),
+            // 这里做同义兜底,避免 C++ 模式下交付表读取被误判为"尚未生成"。
+            if ((excel == null || excel.isEmpty() || !new File(excel).isFile())
+                    && t.getResult() instanceof Map) {
+                Object wb = ((Map<?, ?>) t.getResult()).get("workbook");
+                if (wb != null && new File(String.valueOf(wb)).isFile()) excel = String.valueOf(wb);
             }
             if (excel == null || excel.isEmpty() || !new File(excel).isFile()) {
                 return Result.error("确定性交付Excel尚未生成;辨识完成后自动写入");

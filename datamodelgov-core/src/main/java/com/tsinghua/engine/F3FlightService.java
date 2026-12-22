@@ -822,24 +822,47 @@ public class F3FlightService {
             rootSha = sha256Hex(new File(rootWbPath));
         } catch (Exception ignore) { }
         final String rootShaF = rootSha;
+        // C++ 单引擎(无 MATLAB):f3_uq 只用 sourceWorkbook 的 CorrectionSchedule 加载健康曲线,
+        // 既不读 ConditionalNuisance 表,也不校验 deterministic_workbook_sha256 节点网格。
+        // MATLAB 的"方法C后验+SHA精确匹配"合同在此是空转——满足无用、不满足却把用户卡死
+        // (日志"命中=2"却全被 SHA 硬过滤)。故 cpp 下 SHA 仅作优选,不硬拒;
+        // 找不到后验时允许直接用演化起点父工作簿(2p4参数化交付,必含CorrectionSchedule)作先验来源。
+        final boolean cppPrior = modelingRunnerFactory.cppActive();
         File priorFile = null;
         String priorMethod = null;
-        for (File cand : priorCandidates) {
-            String mid = readSheetSingleValue(cand, "Manifest", "method_id");
-            String status = readSheetSingleValue(cand, "Manifest", "formal_status");
-            if (mid == null || status == null || !status.toUpperCase().contains("ACCEPTED")) continue;
-            if (rootShaF != null) {
-                String dsha = readSheetSingleValue(cand, "Manifest", "deterministic_workbook_sha256");
-                if (dsha == null || !dsha.equalsIgnoreCase(rootShaF)) continue; // 节点网格不一致,选了也必败
+        if (cppPrior) {
+            // C++ f3_uq 只从 sourceWorkbook 读 CorrectionSchedule 曲线;posterior 交付没有该表,
+            // 故演化起点父工作簿(必含CorrectionSchedule)才是唯一自洽的先验来源,优先直用。
+            if (rootWbPath != null && new File(rootWbPath).isFile()) {
+                priorFile = new File(rootWbPath);
+                priorMethod = m;
+                log.info("自演化UQ(C++):以演化起点父工作簿作概率先验来源: {}", rootWbPath);
             }
-            if (priorFile == null || (mid.equalsIgnoreCase(m) && !priorMethod.equalsIgnoreCase(m))) {
-                // 首个合法候选;若后来出现与本次评估方法同名的先验则优先
-                priorFile = cand;
-                priorMethod = mid.toUpperCase();
-            }
-            if (priorMethod != null && priorMethod.equalsIgnoreCase(m)) break;
         }
         if (priorFile == null) {
+            int bestScore = -1;
+            for (File cand : priorCandidates) {
+                String mid = readSheetSingleValue(cand, "Manifest", "method_id");
+                String status = readSheetSingleValue(cand, "Manifest", "formal_status");
+                if (mid == null || status == null || !status.toUpperCase().contains("ACCEPTED")) continue;
+                String dsha = readSheetSingleValue(cand, "Manifest", "deterministic_workbook_sha256");
+                boolean shaMatch = rootShaF != null && dsha != null && dsha.equalsIgnoreCase(rootShaF);
+                // MATLAB 合同:节点网格不一致直接拒; C++ 不校验节点 SHA,仅作优选分数
+                if (!cppPrior && rootShaF != null && !shaMatch) continue;
+                int score = (shaMatch ? 4 : 0) + (mid.equalsIgnoreCase(m) ? 1 : 0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    priorFile = cand;
+                    priorMethod = mid.toUpperCase();
+                }
+                if (shaMatch && mid.equalsIgnoreCase(m)) break;
+            }
+        }
+        if (priorFile == null) {
+            if (cppPrior) {
+                throw new IOException("未找到可作为概率先验来源的演化起点工作簿(2p4参数化交付,须含CorrectionSchedule表);"
+                        + "请确认自演化任务已登记父模型且交付文件存在后重试");
+            }
             throw new IOException("未找到可作概率先验的后验交付:须同时满足①formal_status为ACCEPTED;"
                     + "②deterministic_workbook_sha256与演化起点工作簿一致(同节点网格);"
                     + "③含ConditionalNuisance条件物理参数表——该表仅TC24「方法C」评估导出"
@@ -1046,8 +1069,14 @@ public class F3FlightService {
         }
         final String runDir = ((String) res.get("outputRoot")).replace('\\', '/');
         File runDirFile = new File(runDir);
-        for (String need : new String[]{"result.mat", "f3_result_manifest.json",
-                "f3_execution_plan.json", "delivery/model.xlsx"}) {
+        // MATLAB(UQ适配器)从 resultDirectory 读 result.mat/f3_execution_plan.json;
+        // C++ 引擎(f3_stage4)只写 f3_result_manifest.json 与 delivery/model.xlsx,
+        // 且 f3_uq 不读 resultDirectory——C++ 模式不能拿 MATLAB 交付清单卡住 UQ。
+        String[] needed = modelingRunnerFactory.cppActive()
+                ? new String[]{"f3_result_manifest.json", "delivery/model.xlsx"}
+                : new String[]{"result.mat", "f3_result_manifest.json",
+                   "f3_execution_plan.json", "delivery/model.xlsx"};
+        for (String need : needed) {
             if (!new File(runDirFile, need).isFile()) {
                 throw new IOException("建模交付不完整,缺少 " + need + ";请重新执行稳态飞参建模后再评估");
             }
@@ -1422,6 +1451,10 @@ public class F3FlightService {
         String st = task.getUqStatus();
         if (!"EXECUTING".equals(st) && !"PREPARING".equals(st)) return false;
         if (running.get(key + ":uq") != null) return false; // 真在跑,不动
+        // 启动保护窗:UQ 受理后准备阶段 runner 尚未注册,/status 轮询会把"真在准备"误判为
+        // 会话中断;真正陈旧态是服务重启遗留,uqStartedAt 必在过去。10 分钟内不动。
+        if (task.getUqStartedAt() != null
+                && System.currentTimeMillis() - task.getUqStartedAt() < 10 * 60 * 1000L) return false;
         try {
             EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), key);
             if (tk != null && ("EXECUTING".equals(tk.getUqStatus()) || "PREPARING".equals(tk.getUqStatus()))) {

@@ -279,7 +279,42 @@ public class TestbenchService {
         File sf = new File(s.adapterDir, "status.json");
         if (sf.exists()) {
             try {
-                out.put("live", new com.fasterxml.jackson.databind.ObjectMapper().readValue(sf, Object.class));
+                Object liveObj = new com.fasterxml.jackson.databind.ObjectMapper().readValue(sf, Object.class);
+                out.put("live", liveObj);
+                // C++ 路径的 stop/步数耗尽/物理停转由 worker 直接写 status.json(lifecycle=terminated),
+                // 不经过 Java 的 terminateFullmode,内存 s.phase 会永远停在 RUNNING——前端据此显示
+                // "仿真运行中"且拒绝关闭。读 live 时把 C++ 终态同步回 phase/message,与 MATLAB 同口径。
+                if (s.cpp && liveObj instanceof Map) {
+                    Map<?, ?> live = (Map<?, ?>) liveObj;
+                    String lifecycle = String.valueOf(live.get("lifecycle"));
+                    // C++ worker 的 pause 命令只写 inbox,不回写 Java 内存 s.phase;
+                    // 这里把 worker 已落盘的 paused 相位同步回 phase,前端据此把暂停按钮切成"继续"。
+                    // 与 terminated/failed 同步同口径,仅在相位变化时落盘,避免轮询重复写索引。
+                    if ("paused".equals(lifecycle) && !"PAUSED".equals(s.phase)) {
+                        s.phase = "PAUSED";
+                        s.message = "已暂停(保持状态)";
+                        out.put("phase", s.phase);
+                        out.put("message", s.message);
+                        writeFullmodeIndex(s);
+                    } else if ("terminated".equals(lifecycle)) {
+                        s.phase = "ENDED";
+                        String reason = String.valueOf(live.get("stopReason"));
+                        s.message = "仿真已结束(C++终止推进"
+                                + (reason == null || reason.isEmpty() || "null".equals(reason) ? "" : ": " + reason) + ")";
+                        out.put("phase", s.phase);
+                        out.put("message", s.message);
+                        writeFullmodeIndex(s);
+                    } else if ("failed".equalsIgnoreCase(lifecycle) || "error".equalsIgnoreCase(lifecycle)) {
+                        s.phase = "FAILED";
+                        s.message = "仿真失败(C++会话 lifecycle=" + lifecycle + ")";
+                        Object errObj = live.get("error");
+                        s.error = errObj == null ? null : String.valueOf(errObj);
+                        out.put("phase", s.phase);
+                        out.put("message", s.message);
+                        out.put("error", s.error);
+                        writeFullmodeIndex(s);
+                    }
+                }
             } catch (Exception e) {
                 log.debug("fullmode status.json 读取中(可能正在原子替换)", e);
             }
@@ -349,14 +384,19 @@ public class TestbenchService {
         FullmodeSession s = requireFullmode(projectId);
         checkFullmodeOperator(s);
         if (s.cpp) {
+            // 从 PAUSED 恢复必须下发 resume:worker 的 run 分支走 sess.begin(),
+            // 而 begin 只允许 prepared 态,paused 态会抛 "Only a prepared session can begin.",
+            // 导致点「继续」无反应;prepared/READY 才下发 run。
+            boolean resuming = "PAUSED".equals(s.phase);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("phase", "RUNNING");
             s.phase = "RUNNING";
-            s.message = "C++仿真运行中";
+            s.message = resuming ? "C++仿真恢复推进中" : "C++仿真运行中";
             writeFullmodeIndex(s);
             try {
                 Map<String, Object> cmd = new LinkedHashMap<>();
-                cmd.put("kind", "run");
+                cmd.put("kind", resuming ? "resume" : "run");
+                if (resuming) cmd.put("action", "resume");
                 writeCppInboxCommand(s, cmd);
             } catch (IOException e) {
                 throw e;
@@ -982,8 +1022,10 @@ public class TestbenchService {
                 chain = new ArrayList<>();
                 for (Object o : (List<?>) stages) chain.add(String.valueOf(o));
             }
-            // 六部件设计解(design)为合同级显式来源:必须选定已提交(commit)的设计点任务,
-            // 其 task/MiddleData/design_state.mat 才存在(sht_design_point_task commit 时写出);
+            // 六部件设计解(design)为合同级显式来源:必须选定已完成的设计点任务,
+            // 其设计状态产物才存在——C++引擎在solve阶段写 task/MiddleData/design_state.json,
+            // MATLAB引擎在commit阶段写 task/MiddleData/design_state.mat;两种引擎产物均接受,
+            // 单引擎cpp模式不再因写死.mat而误报。
             // 模型/DLL目录同时指向该设计点的候选目录(与官方SimpleTest链一致)。
             Object dpObj = cfg.remove("designTaskId");
             if (chain.contains("design")) {
@@ -1000,10 +1042,19 @@ public class TestbenchService {
                     throw new IllegalArgumentException("设计点任务 " + dpId + " 仍在执行中,请等待完成后重试");
                 }
                 File dpWork = store.testbenchWorkDir(projectId, dpId);
-                File stateFile = new File(dpWork, "task" + File.separator + "MiddleData" + File.separator + "design_state.mat");
+                File middleData = new File(dpWork, "task" + File.separator + "MiddleData");
+                // C++引擎设计点任务在solve阶段写 design_state.json(design_point.cpp),
+                // MATLAB引擎在commit阶段写 design_state.mat(sht_design_point_task.m)。
+                // 分别探测两种产物,命中哪个就用哪个作为设计状态来源,保持双引擎通用。
+                File stateFile = new File(middleData, "design_state.json");
                 if (!stateFile.isFile()) {
-                    throw new IllegalArgumentException("设计点任务 " + dpId
-                            + " 缺少 MiddleData/design_state.mat——请先在该设计点任务页完成\"提交设计(commit)\"(仅求解未提交不产出设计状态)");
+                    stateFile = new File(middleData, "design_state.mat");
+                }
+                if (!stateFile.isFile()) {
+                    String hint = isCppEngine()
+                            ? "缺少 MiddleData/design_state.json(C++设计点求解产物)——请先在该设计点任务页完成求解(solve)"
+                            : "缺少 MiddleData/design_state.mat——请先在该设计点任务页完成\"提交设计(commit)\"(仅求解未提交不产出设计状态)";
+                    throw new IllegalArgumentException("设计点任务 " + dpId + " " + hint);
                 }
                 // 候选目录:优先取设计点 result.json 里的 candidateDirectory
                 String candDir = null;
@@ -1403,7 +1454,12 @@ public class TestbenchService {
     private Map<String, Object> runTaskViaDmgCpp(TaskRun r, String featureId, String action) throws Exception {
         Map<String, Object> cfg = new LinkedHashMap<>();
         if (r.config != null) cfg.putAll(r.config);
-        cfg.put("taskDirectory", r.taskDirectory.replace('\\', '/'));
+        // C++ F-09/F-10 合同:taskDirectory 由程序自建且必须不存在;Java 侧已为适配器建好 workDir,
+        // 直接传它必报 "Design point task directory already exists"。与 MATLAB 适配器
+        // (u.taskDirectory = fullfile(c.taskDirectory,'task')) 同源,下传 task 子目录。
+        // solve 与 commit 均经本方法,取同一子目录,产物读写一致。
+        File cppTaskDir = new File(r.taskDirectory, "task");
+        cfg.put("taskDirectory", cppTaskDir.getAbsolutePath().replace('\\', '/'));
         File cppRuntime = cppCRuntimeDir(r.projectId);
         cfg.put("runtimeDirectory", cppRuntime.getAbsolutePath().replace('\\', '/'));
         // F-09/F-10 的 C++ 实现从 sourceDirectory 拼模型路径(solve 读 Turboshaft-TS.mdl,commit 回写原 MDL),
@@ -1637,20 +1693,46 @@ m.append("    case 'savepackage'\n");
      *  (三件套 Turboshaft-TS.mdl/Turboshaft-TS-Split.mdl/x64/Release,GTESS 从该目录加载模型/MAP)。
      *  配置层(cpp.program-root/matlab.r06.root)优先;项目自包含副本由 ensureCRuntime 兜底补齐。 */
     private File cppCRuntimeDir(String projectId) throws IOException {
-        File pd = dmgCppServer != null ? dmgCppServer.programDir("C_runtime") : null;
-        if (pd != null && hasCProjectFiles(pd)) return pd;
-        File programsRoot = workProgramsDir(projectId).getParentFile();
-        ensureCRuntime(programsRoot);
-        File cr = new File(programsRoot, "C_runtime");
-        if (hasCProjectFiles(cr)) return cr;
-        File[] subs = programsRoot.listFiles(File::isDirectory);
-        if (subs != null) {
-            for (File d : subs) {
-                if (hasCProjectFiles(d)) return d;
+        File configured = dmgCppServer != null ? dmgCppServer.programDir("C_runtime") : null;
+        if (hasCProjectFiles(configured)) return configured;
+
+        // 候选程序层：配置交付树 > 项目 workdir/programs > 项目目录/programs > 部署根共享 programs。
+        // 旧项目的 programs 目录可能压根不存在，ensureCRuntime 现在会先建目录再从 jar 补齐。
+        List<File> roots = new ArrayList<>();
+        if (configured != null && configured.getParentFile() != null) roots.add(configured.getParentFile());
+        File workRoot = workProgramsDir(projectId).getParentFile();
+        if (workRoot != null) roots.add(workRoot);
+        try {
+            File projectRoot = new File(store.projectDir(projectId), "programs");
+            if (!roots.contains(projectRoot)) roots.add(projectRoot);
+        } catch (IOException e) {
+            log.warn("读取项目目录失败,跳过其 programs 候选: {}", e.getMessage());
+        }
+        File shared = new File("programs");
+        if (!roots.contains(shared)) roots.add(shared);
+        File appShared = new File("app/programs");
+        if (!roots.contains(appShared)) roots.add(appShared);
+
+        List<String> attempts = new ArrayList<>();
+        for (File root : roots) {
+            try {
+                ensureCRuntime(root);
+            } catch (IOException e) {
+                attempts.add(root + ": " + e.getMessage());
+                continue;
+            }
+            File cr = new File(root, "C_runtime");
+            if (hasCProjectFiles(cr)) return cr;
+            File[] subs = root.listFiles(File::isDirectory);
+            if (subs != null) {
+                for (File d : subs) {
+                    if (hasCProjectFiles(d)) return d;
+                }
             }
         }
         throw new IOException("未找到C_runtime C工程(需含 Turboshaft-TS.mdl/Turboshaft-TS-Split.mdl/"
-                + "x64/Release);请配置 cpp.program-root 指向交付程序层,或在项目程序树下放置C_runtime目录");
+                + "x64/Release);请配置 cpp.program-root 指向交付程序层,或在项目程序树下放置C_runtime目录"
+                + (attempts.isEmpty() ? "" : ";尝试详情:" + String.join(" | ", attempts)));
     }
 
     private synchronized File ensureProgramSource(String projectId) throws IOException {
@@ -1739,12 +1821,18 @@ m.append("    case 'savepackage'\n");
         return dir != null && dir.isDirectory()
                 && new File(dir, "Turboshaft-TS.mdl").isFile()
                 && new File(dir, "Turboshaft-TS-Split.mdl").isFile()
-                && new File(dir, "x64/Release/GTESS.dll").isFile();
+                // Windows 交付树是 GTESS.dll，麒麟/C++ 引擎侧可能是 GTESS.so，两者都算完整
+                && (new File(dir, "x64/Release/GTESS.dll").isFile()
+                    || new File(dir, "x64/Release/GTESS.so").isFile());
     }
 
     /** 确保项目程序树(program/)含C工程(C_runtime):缺失时从交付树classes或jar补齐,否则resolve_c_root报candidate count=0。 */
     private void ensureCRuntime(File programsRoot) throws IOException {
-        if (programsRoot == null || !programsRoot.isDirectory()) return;
+        if (programsRoot == null) return;
+        // 旧项目/外部 workdir 可能还没有 programs 目录：必须先建出来，否则下面的 jar 补齐会整体跳过
+        if (!programsRoot.isDirectory() && !programsRoot.mkdirs()) {
+            throw new IOException("无法创建项目程序树目录: " + programsRoot);
+        }
         File[] subs = programsRoot.listFiles(File::isDirectory);
         if (subs != null) {
             for (File d : subs) {
