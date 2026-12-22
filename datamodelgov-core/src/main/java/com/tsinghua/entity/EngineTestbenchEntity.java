@@ -64,4 +64,8 @@ public class EngineTestbenchEntity {
     @ApiModelProperty(value = "结束时间(毫秒)")
     @Field(name = "finishedTime")
     private Long finishedTime;
+
+    @ApiModelProperty(value = "试车台任务索引 JSON 全文(与 testbench-sessions/*.json 同写同存,恢复不再回读文件)")
+    @Field(name = "archiveJson")
+    private String archiveJson;
 }

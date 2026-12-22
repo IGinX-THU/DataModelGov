@@ -69,4 +69,8 @@ public class EnginePredictionEntity {
     @ApiModelProperty(value = "完成时间(毫秒)")
     @Field(name = "finishedTime")
     private Long finishedTime;
+
+    @ApiModelProperty(value = "预测记录 JSON 全文(与 predictions/*.json 同写同存,查询/恢复不再回读文件)")
+    @Field(name = "archiveJson")
+    private String archiveJson;
 }

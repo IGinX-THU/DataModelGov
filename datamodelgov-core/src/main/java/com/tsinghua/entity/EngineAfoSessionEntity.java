@@ -65,4 +65,8 @@ public class EngineAfoSessionEntity {
     @ApiModelProperty(value = "结束时间(毫秒)")
     @Field(name = "finishedTime")
     private Long finishedTime;
+
+    @ApiModelProperty(value = "AFO会话索引 JSON 全文(与会话索引同写同存,查询不再回读文件)")
+    @Field(name = "archiveJson")
+    private String archiveJson;
 }

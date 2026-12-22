@@ -72,7 +72,7 @@
                         WB().h('div', { class: 'wb-identity-label' }, '当前发动机'),
                         WB().h('div', { class: 'wb-identity-name' }, p.engineId || '—'),
                         WB().h('div', { class: 'wb-identity-meta' }, p.engineDesc || ''),
-                        WB().h('div', { class: 'wb-identity-meta', 'data-engine-mode': '' }, '引擎后端: 检测中...'),
+                        WB().h('div', { class: 'wb-identity-meta wb-engine-mode' }, '引擎后端: 检测中...'),
                         WB().h('div', { class: 'wb-identity-meta' }, '本地运行'))),
                 WB().h('main', { class: 'wb-main' })));
 
@@ -85,17 +85,18 @@
                 }, '引擎日志加载中...'),
                 WB().h('span', { class: 'wb-engine-status', style: 'flex-shrink:0' }, '引擎状态查询中...')));
             this._startEngineStatusPolling();
-            this._renderEngineBadge();
 
             this.appendChild(app);
             this._app = app;
+            // 左下角引擎后端标识:必须在 _app 赋值后调用,否则元素查询落空永远停在"检测中"
+            this._renderEngineBadge();
             const first = cfg.nav.find(n => !n.badge);
             if (first) this._navigate(first.key);
         }
 
         /** 左下角引擎后端标识:取后端 engine-status 的 mode(engine.mode=cpp|matlab),不再写死 MATLAB R2019b。 */
         async _renderEngineBadge() {
-            const el = this._app && this._app.querySelector('[data-engine-mode]');
+            const el = this._app && this._app.querySelector('.wb-engine-mode');
             if (!el) return;
             let mode = '';
             try {

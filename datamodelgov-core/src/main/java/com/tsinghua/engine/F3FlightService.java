@@ -1266,18 +1266,24 @@ public class F3FlightService {
                     File delivery = findDelivery(uqDir);
                     if (delivery != null) uqRes.put("workbook", delivery.getAbsolutePath().replace('\\', '/'));
                 }
-                // uqstatus读持久化控制状态,失败不影响已完成交付
-                try {
-                    Map<String, Object> stCall = new LinkedHashMap<>();
-                    stCall.put("action", "uqstatus");
-                    Map<String, Object> stCfg = new LinkedHashMap<>();
-                    stCfg.put("outputRoot", uqDir.getAbsolutePath().replace('\\', '/'));
-                    stCall.put("configuration", stCfg);
-                    stCall.put("resultFile", new File(adapterDir, "f3-uq-status-result.json")
-                            .getAbsolutePath().replace('\\', '/'));
-                    Map<String, Object> st = runAdapter(adapterDir, "dmg_f3_task", task, key, stCall, "f3-uq-status");
-                    uqRes.put("intervalStatus", st.get("status"));
-                } catch (Exception ignore) { }
+                // uqstatus读持久化控制状态,失败不影响已完成交付。
+                // C++ 引擎无 uqstatus 动作(f3_stage4 只认 uqrun/uqassessment/trend/prediction*),
+                // 照 MATLAB 合同调用会经 resolveFeature 落到 f3_steady 默认分支,真跑一次辨识——必须跳过。
+                if (modelingRunnerFactory.cppActive()) {
+                    emitLog(key, "C++ 引擎无 uqstatus 动作,跳过区间状态回读");
+                } else {
+                    try {
+                        Map<String, Object> stCall = new LinkedHashMap<>();
+                        stCall.put("action", "uqstatus");
+                        Map<String, Object> stCfg = new LinkedHashMap<>();
+                        stCfg.put("outputRoot", uqDir.getAbsolutePath().replace('\\', '/'));
+                        stCall.put("configuration", stCfg);
+                        stCall.put("resultFile", new File(adapterDir, "f3-uq-status-result.json")
+                                .getAbsolutePath().replace('\\', '/'));
+                        Map<String, Object> st = runAdapter(adapterDir, "dmg_f3_task", task, key, stCall, "f3-uq-status");
+                        uqRes.put("intervalStatus", st.get("status"));
+                    } catch (Exception ignore) { }
+                }
 
                 EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), key);
                 tk.setUqStatus("COMPLETED");

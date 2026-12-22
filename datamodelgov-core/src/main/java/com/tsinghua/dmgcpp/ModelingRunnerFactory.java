@@ -14,7 +14,8 @@ import java.util.Set;
 /**
  * 建模类任务执行器工厂：单引擎语义，无回退——
  * engine.mode=cpp 时只走 dmg-cpp（不可用直接报错，绝不回退 MATLAB，避免静默走错引擎）；
- * engine.mode=matlab 时只走 MATLAB 池。仅 LOCAL_ONLY 的 Java 本地后处理不受模式影响。
+ * engine.mode=matlab 时只走 MATLAB 池。LOCAL_ONLY(结果回读/停止适配器)是 MATLAB 专属,
+ * cpp 模式下直接报错(明细走 Java POI 直读/C++ 明细JSON,停止走 run_control 直写)。
  */
 @Component
 public class ModelingRunnerFactory {
@@ -42,9 +43,14 @@ public class ModelingRunnerFactory {
                                      MatlabFunctionRunner.ProgressCancellationSink sink) throws IOException {
         boolean cppMode = properties.isEnabled();
         if (cppMode) {
+            // 回读/停止适配器(dmg_*_read/dmg_tc24_stop)是 MATLAB 专属:
+            // cpp 模式下明细由 Java POI 直读或 C++ 结构化明细JSON兜底,安全停止由 run_control 直写。
+            // 绝不能"维持原路径"去碰 MATLAB 池——那会报"MATLAB 引擎池不可用",误导排障方向。
             if (LOCAL_ONLY.contains(function)) {
-                // Java 本地后处理(结果明细回读/停止请求)，无引擎执行语义，维持原路径
-                return matlabRunner(adapterDir, function, args, logFile, enginePool, sink);
+                throw new IOException("engine.mode=cpp 不支持 MATLAB 适配器 " + function
+                        + ";明细回读应由 Java POI 直读或 C++ 结构化明细JSON兜底,"
+                        + "安全停止由 run_control/stop_request.json 直写。"
+                        + "若持续出现,请检查交付Excel格式是否被识别。");
             }
             if (!manager.isAvailable()) {
                 throw new IOException("engine.mode=cpp 但 dmg-server 未就绪(不回退 MATLAB)；"

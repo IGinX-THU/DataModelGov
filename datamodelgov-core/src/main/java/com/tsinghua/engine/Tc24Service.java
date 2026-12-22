@@ -274,7 +274,7 @@ public class Tc24Service {
                 // 引擎无关文案:cpp 模式没有 MATLAB,logTail 里出现 MATLAB 字样会误导(用户明确要求)
                 t.setMessage("系数辨识执行中");
                 store.saveTask(t);
-                emitLog(key, "调用 Start_TC24_00_Offline, route=" + task.getRoute());
+                emitLog(key, "调用辨识程序(Start_TC24_00_Offline), route=" + task.getRoute());
 
                 runner = modelingRunnerFactory.create(adapterDir, "dmg_tc24_task",
                         new Object[]{configFile.getAbsolutePath()},
@@ -718,6 +718,12 @@ public class Tc24Service {
     private boolean runF34DReadAdapter(String resultFile, File detailOut, StringBuilder errorOut,
                                        String projectId) throws IOException {
         if (detailOut.exists()) return true; // 已生成过,直接复用
+        if (modelingRunnerFactory.cppActive()) {
+            String msg = "engine.mode=cpp 不支持 MATLAB 回读适配器 dmg_f34_d_read;"
+                    + "局部D交付应由 Java POI 直读(F3DeliveryDetailReader),POI 失败时无 MATLAB 兜底";
+            if (errorOut != null) errorOut.append(msg);
+            throw new IOException(msg);
+        }
         try {
             File programCopy = ensureTc24Source(projectId);
             File adapterDir = new File(System.getProperty("java.io.tmpdir"), "datamodelgov-read-adapter");
@@ -803,6 +809,12 @@ public class Tc24Service {
     private boolean runReadAdapter(String resultFile, File detailOut, String[] fields, String projectId,
                                    StringBuilder errorOut) throws IOException {
         if (detailOut.exists()) return true; // 已生成过,直接复用
+        if (modelingRunnerFactory.cppActive()) {
+            String msg = "engine.mode=cpp 不支持 MATLAB 回读适配器 dmg_tc24_read;"
+                    + "result_view.mat 为 MATLAB 专属产物,请使用 C++ 结构化明细JSON(dmg_result_detail.json)";
+            if (errorOut != null) errorOut.append(msg);
+            throw new IOException(msg);
+        }
         try {
             File programCopy = ensureTc24Source(projectId);
             File adapterDir = new File(System.getProperty("java.io.tmpdir"), "datamodelgov-read-adapter");
@@ -956,7 +968,7 @@ public class Tc24Service {
                 t.setUqMessage("UQ 评估执行中(方法 " + m + ")");
                 t.setUqStartedAt(System.currentTimeMillis());
                 store.saveTask(t);
-                emitLog(key, "调用 Start_TC24_00_Offline, task=uq, method=" + m);
+                emitLog(key, "调用UQ评估程序(Start_TC24_00_Offline), task=uq, method=" + m);
 
                 // 准备阶段(引擎runner尚未注册)收到取消请求:直接以取消结束
                 if (uqCancelPending.remove(key + ":uq") != null) {
@@ -1458,6 +1470,12 @@ public class Tc24Service {
                 if (prev.contains("posteriorQ025")) return true;
             } catch (Exception ignore) { }
         }
+        if (modelingRunnerFactory.cppActive()) {
+            String msg = "engine.mode=cpp 不支持 MATLAB 回读适配器 dmg_tc27_read;"
+                    + "TC27交付应由 Java POI 直读(Tc27DeliveryDetailReader),POI 失败时无 MATLAB 兜底";
+            if (errorOut != null) errorOut.append(msg);
+            throw new IOException(msg);
+        }
         try {
             File programCopy = ensureTc24Source(projectId);
             File adapterDir = new File(System.getProperty("java.io.tmpdir"), "datamodelgov-read-adapter");
@@ -1526,6 +1544,7 @@ public class Tc24Service {
     }
 
     private File findUqDeliveryExcelDeep(File uqOutputDir) {
+        if (!uqOutputDir.isDirectory()) return null; // 目录不存在直接返回,避免Files.walk抛NoSuchFileException
         try (Stream<Path> walk = Files.walk(uqOutputDir.toPath(), 6)) {
             return walk.map(Path::toFile)
                     .filter(f -> f.isFile() && f.getName().toLowerCase().endsWith(".xlsx"))
@@ -1538,6 +1557,7 @@ public class Tc24Service {
     }
 
     private File findUqDeliveryExcel(File uqOutputDir, String runId) {
+        if (!uqOutputDir.isDirectory()) return null; // 目录不存在直接返回,避免Files.walk抛NoSuchFileException
         try (Stream<Path> walk = Files.walk(uqOutputDir.toPath(), 3)) {
             return walk.map(Path::toFile)
                     .filter(f -> f.isFile() && f.getName().toLowerCase().endsWith(".xlsx"))
@@ -1550,25 +1570,43 @@ public class Tc24Service {
     }
 
 
-    /** 为UQ记录定位交付Excel:记录字段优先,缺失时从任务result摘要的delivery.workbookFile回补。 */
+    /** 为UQ记录定位交付Excel:记录字段优先,缺失时从任务result摘要的delivery.workbookFile回补,
+     *  再按 UQ runId 匹配任务目录下的专用输出目录(自演化 evolution-uq-<runId> / 飞参 f3-*-uq-<runId>),
+     *  最后回退 TC24 固定的 uq-output;所有目录不存在时如实返回 null,不抛 NoSuchFileException。 */
     public File findUqDeliveryForRecord(String projectId, EngineModels.UqRecord record) throws IOException {
         if (record.getDeliveryFile() != null && new File(record.getDeliveryFile()).isFile()) {
             return new File(record.getDeliveryFile());
         }
         EngineModels.ModelingTask task = store.getTask(projectId, record.getTaskId());
         if (task != null && task.getUqResult() != null) {
-            Object delivery = task.getUqResult().get("delivery");
-            if (delivery instanceof Map) {
-                Object wf = ((Map<?, ?>) delivery).get("workbookFile");
-                if (wf != null && new File(String.valueOf(wf)).isFile()) {
-                    record.setDeliveryFile(String.valueOf(wf));
+            // TC24 UQ 写 delivery.workbookFile;F3/自演化 UQ 的 uqResult 直接带 workbook/deliveryFile
+            for (String[] path : new String[][]{{"delivery", "workbookFile"}, {"workbook", null}, {"deliveryFile", null}}) {
+                Object cur = task.getUqResult().get(path[0]);
+                if (path[1] != null && cur instanceof Map) cur = ((Map<?, ?>) cur).get(path[1]);
+                if (cur != null && new File(String.valueOf(cur)).isFile()) {
+                    record.setDeliveryFile(String.valueOf(cur));
                     store.saveUqRecord(record);
-                    return new File(String.valueOf(wf));
+                    return new File(String.valueOf(cur));
                 }
             }
         }
         File dir = store.taskWorkDir(projectId, record.getTaskId());
-        return findUqDeliveryExcel(new File(dir, "uq-output"), record.getRunId());
+        // 兜底:任务目录下按 UQ runId 匹配专用输出目录(目录名以 -<runId> 结尾)
+        String rid = record.getRunId() == null ? "" : record.getRunId().trim();
+        if (!rid.isEmpty() && dir.isDirectory()) {
+            File[] candDirs = dir.listFiles((d, n) -> n.endsWith("-" + rid));
+            File best = null;
+            if (candDirs != null) {
+                for (File c : candDirs) {
+                    File hit = findUqDeliveryExcelDeep(c);
+                    if (hit != null && (best == null || hit.lastModified() > best.lastModified())) best = hit;
+                }
+            }
+            if (best != null) return best;
+        }
+        // TC24 固定目录(不存在时不再 Files.walk 抛 NoSuchFileException)
+        File uqOut = new File(dir, "uq-output");
+        return uqOut.isDirectory() ? findUqDeliveryExcel(uqOut, record.getRunId()) : null;
     }
 
     /** 把 UQ 记录 id 追加到模型成果的 uqRecordIds(去重)。 */

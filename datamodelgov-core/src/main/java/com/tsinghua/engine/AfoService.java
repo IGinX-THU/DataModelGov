@@ -1984,20 +1984,29 @@ public class AfoService {
         idx.put("hasResult", new File(od, "result.json").exists());
         idx.put("hasExcel", findExcel(od) != null);
         // 元数据与predictions/uq同模式:projects/{pid}/afo/{runId}.json(列表/追溯入口)
+        // owner在HTTP线程先捕获(idx);一次序列化同时用于本地落盘与 IginX 行 archiveJson
+        idx.put("owner", AuthUtil.getCurrentUsername());
+        String archiveJson;
+        try {
+            archiveJson = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writerWithDefaultPrettyPrinter().writeValueAsString(idx);
+        } catch (Exception e) {
+            archiveJson = null;
+        }
         try {
             File metaDir = store.afoSessionDir(s.projectId);
             if (!metaDir.exists() && !metaDir.mkdirs()) throw new IOException("无法创建元数据目录: " + metaDir);
-            new com.fasterxml.jackson.databind.ObjectMapper()
-                    .writerWithDefaultPrettyPrinter()
-                    .writeValue(store.afoSessionFile(s.projectId, s.runId), idx);
+            if (archiveJson != null) {
+                java.nio.file.Files.write(store.afoSessionFile(s.projectId, s.runId).toPath(),
+                        archiveJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
         } catch (Exception e) {
             log.warn("AFO会话元数据写入失败", e);
         }
         // 仿真记录清单(IginX)同步:改异步——同步点原在HTTP请求线程,IGinX会话掉线重连
         // (实测单次~10s)会直接拖住前端/afo/prepare;文件元数据仍同步(会话检查依赖它)。
-        // owner在HTTP线程先捕获(idx),异步线程无安全上下文。
-        idx.put("owner", AuthUtil.getCurrentUsername());
-        indexExecutor.submit(() -> afoSessionService.upsertFromIndex(s.projectId, idx));
+        final String archive = archiveJson;
+        indexExecutor.submit(() -> afoSessionService.upsertFromIndex(s.projectId, idx, archive));
     }
 
     /* ---------- 工具 ---------- */

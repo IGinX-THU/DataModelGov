@@ -24,8 +24,13 @@ public class EngineAfoSessionService extends IginxListService<EngineAfoSessionEn
     @Override
     protected Long rowKeyOf(EngineAfoSessionEntity row) { return row.getCreateTime(); }
 
-    /** 会话建立/阶段变更后同步清单行(按 runId 覆写;idx 为会话索引 Map)。 */
+    /** 会话建立/阶段变更后同步清单行(按 runId 覆写;idx 为会话索引 Map;无全文时保留已有归档)。 */
     public void upsertFromIndex(String projectId, Map<String, Object> idx) {
+        upsertFromIndex(projectId, idx, null);
+    }
+
+    /** archiveJson 为 AFO 会话索引 Map 的 JSON 全文,与摘要行同写同存;传 null 时保留已有行归档。 */
+    public void upsertFromIndex(String projectId, Map<String, Object> idx, String archiveJson) {
         try {
             String runId = String.valueOf(idx.get("runId"));
             EngineAfoSessionEntity row = queryByKey(projectId, runId);
@@ -42,6 +47,8 @@ public class EngineAfoSessionService extends IginxListService<EngineAfoSessionEn
             } else {
                 ts = row.getCreateTime();
             }
+            String archive = (archiveJson != null && !archiveJson.isEmpty())
+                    ? archiveJson : row.getArchiveJson();
             row.setId(ts).setCreateTime(ts)
                     .setProjectId(projectId).setRunId(runId)
                     .setEngineId(str(idx.get("engineId")))
@@ -49,11 +56,18 @@ public class EngineAfoSessionService extends IginxListService<EngineAfoSessionEn
                     .setHasResult(Boolean.TRUE.equals(idx.get("hasResult")) ? 1 : 0)
                     .setHasExcel(Boolean.TRUE.equals(idx.get("hasExcel")) ? 1 : 0)
                     .setSummary(summaryJson(idx.get("config"), "loadMode", "externalAir", "pace", "duration"))
-                    .setFinishedTime(num(idx.get("finishedAt")));
+                    .setFinishedTime(num(idx.get("finishedAt")))
+                    .setArchiveJson(archive);
             iginxClient.getWriteClient().writeMeasurement(row);
         } catch (Exception e) {
             log.warn("AFO会话清单同步失败: runId={}", idx.get("runId"), e);
         }
+    }
+
+    /** 读取 AFO 会话索引 JSON 全文备份(会话索引本地丢失时据此恢复/展示)。 */
+    public String queryArchiveJson(String projectId, String runId) {
+        EngineAfoSessionEntity row = queryByKey(projectId, runId);
+        return row == null ? null : row.getArchiveJson();
     }
 
     /** 从会话config提炼展示字段为JSON摘要(清单行渲染用,避免存储整份config)。 */

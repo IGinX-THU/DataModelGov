@@ -24,8 +24,14 @@ public class EngineTestbenchRecordService extends IginxListService<EngineTestben
     @Override
     protected Long rowKeyOf(EngineTestbenchEntity row) { return row.getCreateTime(); }
 
-    /** 试车台任务/全模式会话建立或阶段变更后同步清单行(按 taskKey 覆写)。 */
+    /** 试车台任务/全模式会话建立或阶段变更后同步清单行(按 taskKey 覆写;无全文时保留已有归档)。 */
     public void upsertFromIndex(String projectId, Map<String, Object> idx) {
+        upsertFromIndex(projectId, idx, null);
+    }
+
+    /** archiveJson 为 testbench-sessions/<taskKey>.json 全文,与摘要行同写同存;
+     *  传 null 时保留已有行归档,本地档案丢失时由 TestbenchService.requireTask 据此恢复。 */
+    public void upsertFromIndex(String projectId, Map<String, Object> idx, String archiveJson) {
         try {
             String key = String.valueOf(idx.get("taskId") != null ? idx.get("taskId") : idx.get("runId"));
             EngineTestbenchEntity row = queryByKey(projectId, key);
@@ -40,6 +46,8 @@ public class EngineTestbenchRecordService extends IginxListService<EngineTestben
                 ts = row.getCreateTime();
             }
             String kind = EngineAfoSessionService.str(idx.get("kind"));
+            String archive = (archiveJson != null && !archiveJson.isEmpty())
+                    ? archiveJson : row.getArchiveJson();
             row.setId(ts).setCreateTime(ts)
                     .setProjectId(projectId).setTaskKey(key)
                     .setKind("design_point".equals(kind) ? "design_point"
@@ -49,10 +57,17 @@ public class EngineTestbenchRecordService extends IginxListService<EngineTestben
                     .setHasExcel(Boolean.TRUE.equals(idx.get("hasExcel")) ? 1 : 0)
                     .setSummary(EngineAfoSessionService.summaryJson(idx.get("config"),
                             "modelMode", "initialKind", "duration"))
-                    .setFinishedTime(EngineAfoSessionService.num(idx.get("finishedAt")));
+                    .setFinishedTime(EngineAfoSessionService.num(idx.get("finishedAt")))
+                    .setArchiveJson(archive);
             iginxClient.getWriteClient().writeMeasurement(row);
         } catch (Exception e) {
             log.warn("试车台记录清单同步失败: key={}", idx.get("taskId"), e);
         }
+    }
+
+    /** 读取试车台任务索引 JSON 全文备份(本地 testbench-sessions/*.json 丢失时据此恢复)。 */
+    public String queryArchiveJson(String projectId, String taskKey) {
+        EngineTestbenchEntity row = queryByKey(projectId, taskKey);
+        return row == null ? null : row.getArchiveJson();
     }
 }

@@ -677,9 +677,11 @@ public class EngineProjectStore {
         }
         File dir = new File(projectDir(r.getProjectId()), "predictions");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建预测目录: " + dir);
-        mapper.writerWithDefaultPrettyPrinter().writeValue(new File(dir, r.getId() + ".json"), r);
+        // 一次序列化同时用于本地落盘与 IginX 行 archiveJson,保证两处内容完全一致
+        String archiveJson = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(r);
+        Files.write(new File(dir, r.getId() + ".json").toPath(), archiveJson.getBytes(StandardCharsets.UTF_8));
         try {
-            predictionRecordService.upsertFromPrediction(r); // 预测记录清单(IginX)同步,失败仅告警
+            predictionRecordService.upsertFromPrediction(r, archiveJson); // 预测记录清单(IginX)同步,失败仅告警
         } catch (Exception e) {
             log.warn("预测记录清单同步失败: rec={}", r.getId(), e);
         }
@@ -724,9 +726,11 @@ public class EngineProjectStore {
         }
         File dir = new File(projectDir(r.getProjectId()), "uq");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建UQ记录目录: " + dir);
-        mapper.writerWithDefaultPrettyPrinter().writeValue(new File(dir, r.getId() + ".json"), r);
+        // 一次序列化同时用于本地落盘与 IginX 行 archiveJson,保证两处内容完全一致
+        String archiveJson = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(r);
+        Files.write(new File(dir, r.getId() + ".json").toPath(), archiveJson.getBytes(StandardCharsets.UTF_8));
         try {
-            uqRecordService.upsertFromUq(r); // UQ记录清单(IginX)同步,失败仅告警
+            uqRecordService.upsertFromUq(r, archiveJson); // UQ记录清单(IginX)同步,失败仅告警
         } catch (Exception e) {
             log.warn("UQ记录清单同步失败: uq={}", r.getId(), e);
         }
@@ -753,7 +757,31 @@ public class EngineProjectStore {
 
     public UqRecord getUqRecord(String projectId, String uqId) throws IOException {
         File f = new File(projectDir(projectId), "uq/" + uqId + ".json");
-        if (!f.exists()) return null;
+        if (!f.exists()) {
+            // 本地档案丢失(重新部署覆盖project/等)时,从 IginX 清单行 archiveJson 恢复原路径
+            String archiveJson = null;
+            try {
+                archiveJson = uqRecordService.queryArchiveJson(projectId, uqId);
+            } catch (Exception e) {
+                log.warn("读取IginX UQ记录备份失败: {} / {}", projectId, uqId, e);
+            }
+            if (archiveJson == null || archiveJson.trim().isEmpty()) return null;
+            f.getParentFile().mkdirs();
+            Files.write(f.toPath(), archiveJson.getBytes(StandardCharsets.UTF_8));
+            log.info("UQ记录档案已从IginX备份恢复: {} / {}", projectId, uqId);
+        }
         return mapper.readValue(f, UqRecord.class);
+    }
+
+    /** 读取 UQ 记录 JSON 全文(关系表 archiveJson 回填用);文件不存在返回 null。 */
+    public String uqArchiveJson(String projectId, String uqId) throws IOException {
+        File f = new File(projectDir(projectId), "uq/" + uqId + ".json");
+        return f.isFile() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : null;
+    }
+
+    /** 读取预测记录 JSON 全文(关系表 archiveJson 回填用);文件不存在返回 null。 */
+    public String predictionArchiveJson(String projectId, String recId) throws IOException {
+        File f = new File(projectDir(projectId), "predictions/" + recId + ".json");
+        return f.isFile() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : null;
     }
 }

@@ -977,13 +977,17 @@ public class TestbenchService {
         try {
             File metaDir = store.testbenchSessionDir(s.projectId);
             if (!metaDir.exists() && !metaDir.mkdirs()) throw new IOException("无法创建元数据目录: " + metaDir);
-            new com.fasterxml.jackson.databind.ObjectMapper().writerWithDefaultPrettyPrinter()
-                    .writeValue(store.testbenchSessionFile(s.projectId, s.runId), idx);
+            // 一次序列化同时用于本地落盘与 IginX 行 archiveJson,保证两处内容完全一致
+            String archiveJson = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writerWithDefaultPrettyPrinter().writeValueAsString(idx);
+            Files.write(store.testbenchSessionFile(s.projectId, s.runId).toPath(),
+                    archiveJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            // 试车台记录清单(IginX)同步,失败仅告警
+            testbenchRecordService.upsertFromIndex(s.projectId, idx, archiveJson);
         } catch (Exception e) {
             log.warn("fullmode元数据写入失败", e);
+            try { testbenchRecordService.upsertFromIndex(s.projectId, idx); } catch (Exception ignore) { }
         }
-        // 试车台记录清单(IginX)同步,失败仅告警
-        testbenchRecordService.upsertFromIndex(s.projectId, idx);
     }
 
     /* ================= 一次性任务(F-09设计点/F-10起动停车) ================= */
@@ -1432,7 +1436,10 @@ public class TestbenchService {
 
     private void taskExec(TaskRun r) {
         try {
-            if (r.cpp) {
+            // isCppEngine 兜底:runTask 受理瞬间 dmg-server 尚未就绪时 r.cpp 可能为 false,
+            // 引擎随后就绪,仍必须走 C++ 分支,否则会落到 dmg_designpoint_task/dmg_startstop_task
+            // (MATLAB 专属适配器,cpp 模式必然失败)。
+            if (r.cpp || isCppEngine()) {
                 boolean dp = "design_point".equals(r.kind);
                 Map<String, Object> res = runTaskViaDmgCpp(r, dp ? "F-09-3" : "F-10", dp ? "solve" : "run");
                 r.phase = "ENDED";
@@ -1475,7 +1482,9 @@ public class TestbenchService {
 
     private void designPointCommit(TaskRun r) {
         try {
-            if (r.cpp) {
+            if (r.cpp || isCppEngine()) {
+                // isCppEngine 兜底:服务重启后 requireTask 从元数据恢复的 TaskRun 不带 cpp 标志,
+                // 不补判会让 cpp 模式的 commit 落到 MATLAB 适配器(dmg_designpoint_task 无 C++ 映射)。
                 runTaskViaDmgCpp(r, "F-09-3", "commit");
                 r.phase = "COMMITTED";
                 r.message = "设计已提交(C++写入原选定MDL并复现)";
@@ -1562,8 +1571,21 @@ public class TestbenchService {
     private TaskRun requireTask(String projectId, String taskId) throws IOException {
         TaskRun r = taskRuns.get(taskId);
         if (r == null) {
-            // 进程重启后从元数据恢复只读视图
+            // 进程重启后从元数据恢复只读视图;本地档案丢失时从 IginX 行 archiveJson 恢复原路径
             File f = store.testbenchSessionFile(projectId, taskId);
+            if (!f.exists()) {
+                String archiveJson = null;
+                try {
+                    archiveJson = testbenchRecordService.queryArchiveJson(projectId, taskId);
+                } catch (Exception e) {
+                    log.warn("读取IginX试车台任务备份失败: {} / {}", projectId, taskId, e);
+                }
+                if (archiveJson != null && !archiveJson.trim().isEmpty()) {
+                    f.getParentFile().mkdirs();
+                    Files.write(f.toPath(), archiveJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    log.info("试车台任务元数据已从IginX备份恢复: {} / {}", projectId, taskId);
+                }
+            }
             if (f.exists()) {
                 Map<String, Object> m = new com.fasterxml.jackson.databind.ObjectMapper().readValue(f, Map.class);
                 r = new TaskRun();
@@ -1598,13 +1620,17 @@ public class TestbenchService {
         try {
             File metaDir = store.testbenchSessionDir(r.projectId);
             if (!metaDir.exists() && !metaDir.mkdirs()) throw new IOException("无法创建元数据目录");
-            new com.fasterxml.jackson.databind.ObjectMapper().writerWithDefaultPrettyPrinter()
-                    .writeValue(store.testbenchSessionFile(r.projectId, r.taskId), idx);
+            // 一次序列化同时用于本地落盘与 IginX 行 archiveJson,保证两处内容完全一致
+            String archiveJson = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writerWithDefaultPrettyPrinter().writeValueAsString(idx);
+            Files.write(store.testbenchSessionFile(r.projectId, r.taskId).toPath(),
+                    archiveJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            // 试车台记录清单(IginX)同步,失败仅告警
+            testbenchRecordService.upsertFromIndex(r.projectId, idx, archiveJson);
         } catch (Exception e) {
             log.warn("试车台任务元数据写入失败", e);
+            try { testbenchRecordService.upsertFromIndex(r.projectId, idx); } catch (Exception ignore) { }
         }
-        // 试车台记录清单(IginX)同步,失败仅告警
-        testbenchRecordService.upsertFromIndex(r.projectId, idx);
     }
 
     /* ================= 适配器 ================= */

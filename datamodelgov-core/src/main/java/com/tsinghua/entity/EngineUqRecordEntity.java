@@ -73,4 +73,8 @@ public class EngineUqRecordEntity {
     @ApiModelProperty(value = "发起时间(毫秒;行时间戳)")
     @Field(name = "createTime")
     private Long createTime;
+
+    @ApiModelProperty(value = "UQ记录 JSON 全文(与 uq/*.json 同写同存,查询/恢复不再回读文件)")
+    @Field(name = "archiveJson")
+    private String archiveJson;
 }

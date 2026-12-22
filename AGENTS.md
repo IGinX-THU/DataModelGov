@@ -219,10 +219,24 @@ java -jar datamodelgov-server\target\datamodelgov-server-1.0.0.jar
   组装结果，**不再回读本地文件**；仅在归档行缺失（旧部署/回填未完成）或 IginX 故障时
   才回退文件，且回填缺行时也要带上全文。
 - 已有实现：`EngineTaskRecordEntity.archiveJson`（task.json）、
-  `EngineModelAssetEntity.archiveJson`（models/*.json）；`EngineProjectStore.saveTask/saveModel`
-  一次序列化同时落盘与入表；`upsertFromTask(t, archiveJson)` /
-  `upsertFromModel(m, archiveJson)` 传 null 时保留已有归档，避免阶段行覆写清掉全文；
-  `/models` 全量接口由 `listModelsFromArchive` 从归档还原。
+  `EngineModelAssetEntity.archiveJson`（models/*.json）、
+  `EngineUqRecordEntity.archiveJson`（uq/*.json）、
+  `EnginePredictionEntity.archiveJson`（predictions/*.json）、
+  `EngineTestbenchEntity.archiveJson`（testbench-sessions/*.json，含 fullmode 会话）、
+  `EngineAfoSessionEntity.archiveJson`（afo/{runId}.json）；
+  `EngineProjectStore.saveTask/saveModel/saveUqRecord/savePrediction` 与
+  `TestbenchService.writeTaskIndex/writeFullmodeIndex`、`AfoService.writeSessionIndex`
+  一次序列化同时落盘与入表；各 `upsert*(..., archiveJson)` 传 null 时保留已有归档，
+  避免阶段行覆写清掉全文；`getTask/getUqRecord`、`TestbenchService.requireTask`
+  本地档案缺失时从 IginX 行恢复原路径；`/models` 全量接口由 `listModelsFromArchive`
+  从归档还原；清单回填（backfillModels/UqRecords/Predictions/Records/Sessions）
+  均为差集补齐且带全文。
+- C++/MATLAB 合同分流（2026-12-22 复核）：`ModelingRunnerFactory` 在 cpp 模式遇
+  `dmg_*_read`/`dmg_tc24_stop` 直接报错（明细走 Java POI 直读/C++ 明细JSON，
+  停止走 run_control 直写，绝不触碰 MATLAB 池）；`taskExec`/`commitDesignPoint`
+  按 `r.cpp || isCppEngine()` 分流（防服务重启后恢复态丢 cpp 标志）；
+  F3 自演化 UQ 的 `readresult`、稳态飞参 UQ 的 `uqstatus` 在 cpp 模式跳过
+  （C++ F-06 无这两个动作，误调会落进默认编排真跑辨识）。
 - 前端左下角引擎标识按 `engine-status` 的 `mode`（`engine.mode=cpp|matlab`）显示，
   不写死 "MATLAB R2019b"。
 - 辨识页状态同步：SSE 之外保留 5s `/status` 兜底轮询（仅运行态发请求），

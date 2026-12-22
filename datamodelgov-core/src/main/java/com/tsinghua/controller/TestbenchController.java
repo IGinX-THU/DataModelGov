@@ -158,18 +158,29 @@ public class TestbenchController {
                 .filter(r -> kind.equals(r.getKind())).count());
     }
 
-    /** 存量记录回填:清单表为空而文件索引存在时,把全模式会话与试车台任务同步进清单表。 */
+    /** 存量记录回填:清单表为空而文件索引存在时,把全模式会话与试车台任务同步进清单表;
+     *  回填行带索引全文到 archiveJson(与 EngineProjectStore 一次序列化口径一致)。 */
     private void backfillRecords(String pid) {
         try {
             if (testbenchRecordService.countList(pid) > 0) return;
             for (Map<String, Object> idx : testbenchService.fullmodeSessions(pid)) {
-                testbenchRecordService.upsertFromIndex(pid, idx);
+                testbenchRecordService.upsertFromIndex(pid, idx, jsonOf(idx));
             }
             for (Map<String, Object> idx : testbenchService.listTasks(pid)) {
-                testbenchRecordService.upsertFromIndex(pid, idx);
+                testbenchRecordService.upsertFromIndex(pid, idx, jsonOf(idx));
             }
         } catch (Exception e) {
             log.warn("试车台记录清单回填失败: projectId={}", pid, e);
+        }
+    }
+
+    /** 索引 Map → JSON 全文(清单行 archiveJson 回填用);失败返回 null(调用方保留旧归档)。 */
+    private static String jsonOf(Map<String, Object> idx) {
+        try {
+            return new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writerWithDefaultPrettyPrinter().writeValueAsString(idx);
+        } catch (Exception e) {
+            return null;
         }
     }
 

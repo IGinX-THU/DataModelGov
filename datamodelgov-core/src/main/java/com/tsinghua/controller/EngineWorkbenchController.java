@@ -658,8 +658,17 @@ public class EngineWorkbenchController {
 
     private void backfillUqRecords(String pid) {
         try {
-            if (uqRecordService.countList(pid) > 0) return;
-            for (EngineModels.UqRecord r : store.listUqRecords(pid)) uqRecordService.upsertFromUq(r);
+            // 差集补齐(不只 count==0 时全量):凡本地 uq/*.json 有而清单缺行的一律补,
+            // 且补行必须带 uq/*.json 全文到 archiveJson,查询/恢复直接读字段不回读文件
+            java.util.Set<String> known = new java.util.HashSet<>();
+            for (com.tsinghua.entity.EngineUqRecordEntity row : uqRecordService.queryAll(pid)) {
+                if (row.getUqId() != null) known.add(row.getUqId());
+            }
+            for (EngineModels.UqRecord r : store.listUqRecords(pid)) {
+                if (r.getId() != null && !known.contains(r.getId())) {
+                    uqRecordService.upsertFromUq(r, store.uqArchiveJson(pid, r.getId()));
+                }
+            }
         } catch (Exception e) {
             log.warn("UQ记录清单回填失败: projectId={}", pid, e);
         }
@@ -690,9 +699,15 @@ public class EngineWorkbenchController {
 
     private void backfillPredictions(String pid) {
         try {
-            if (predictionRecordService.countList(pid) > 0) return;
+            // 差集补齐 + 回填带 predictions/*.json 全文(与 backfillModels/backfillUqRecords 同口径)
+            java.util.Set<String> known = new java.util.HashSet<>();
+            for (com.tsinghua.entity.EnginePredictionEntity row : predictionRecordService.queryAll(pid)) {
+                if (row.getRecId() != null) known.add(row.getRecId());
+            }
             for (EngineModels.PredictionRecord r : store.listPredictions(pid)) {
-                predictionRecordService.upsertFromPrediction(r);
+                if (r.getId() != null && !known.contains(r.getId())) {
+                    predictionRecordService.upsertFromPrediction(r, store.predictionArchiveJson(pid, r.getId()));
+                }
             }
         } catch (Exception e) {
             log.warn("预测记录清单回填失败: projectId={}", pid, e);
