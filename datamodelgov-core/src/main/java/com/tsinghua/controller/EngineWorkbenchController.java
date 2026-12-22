@@ -917,6 +917,7 @@ public class EngineWorkbenchController {
                 FileLibraryEntity entry = new FileLibraryEntity();
                 entry.setProjectId(pid);
                 entry.setCategory("data");
+                entry.setRefId(tid); // 回指任务:任务输入数据缺失时按此从IginX分块备份恢复
                 entry.setKind(kindTxt);
                 registerLibraryEntry(entry, dest, kindTxt);
             } catch (Exception ex) {

@@ -52,6 +52,9 @@ public class EngineProjectStore {
     @org.springframework.beans.factory.annotation.Autowired
     private EngineUqRecordService uqRecordService;
 
+    /** 文件库索引/分块备份:任务输入数据Excel缺失时按 data 类条目从 IginX 恢复。
+     *  fileLibraryMetaService/fileBackupService 字段在下方原有声明(含原 required 默认值),此处不重复定义。 */
+
     @org.springframework.beans.factory.annotation.Autowired
     private EnginePredictionRecordService predictionRecordService;
 
@@ -783,5 +786,101 @@ public class EngineProjectStore {
     public String predictionArchiveJson(String projectId, String recId) throws IOException {
         File f = new File(projectDir(projectId), "predictions/" + recId + ".json");
         return f.isFile() ? new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8) : null;
+    }
+
+    /** 任务输入数据Excel本地缺失(重新部署覆盖project/)时,按文件库 data 类条目
+     *  (refId=taskId 优先,名称精确匹配兜底)从 IginX 分块备份恢复到文件库副本路径,
+     *  并回写任务字段——"写入iginx时备份(上传自动入库+分块),缺失时从iginx下载"。
+     *  恢复失败仅告警,不阻塞任务;返回恢复的字段数。 */
+    public int ensureTaskInputFiles(ModelingTask t) {
+        if (t == null || fileLibraryMetaService == null || fileBackupService == null
+                || t.getId() == null || t.getId().isEmpty()) return 0;
+        String[][] slots = {
+                {"trainingFile", t.getTrainingFile()},
+                {"testFile", t.getTestFile()},
+                {"historyFile", t.getHistoryFile()},
+                {"historyTestFile", t.getHistoryTestFile()},
+                {"identificationFile", t.getIdentificationFile()},
+                {"validationFile", t.getValidationFile()}
+        };
+        int n = 0;
+        boolean dirty = false;
+        for (String[] slot : slots) {
+            String field = slot[0], path = slot[1];
+            if (path == null || path.trim().isEmpty()) continue;
+            if (new File(path).isFile()) continue;
+            String base = new File(path).getName();
+            try {
+                File hit = null;
+                // refId=taskId 的条目优先(上传自动入库带refId;queryByRefId无owner过滤,协作者可恢复)
+                for (FileLibraryEntity e : fileLibraryMetaService.queryByRefId(t.getId())) {
+                    if (!"data".equals(e.getCategory()) || e.getName() == null) continue;
+                    if (!base.equalsIgnoreCase(e.getName())) continue;
+                    try {
+                        File r = fileBackupService.resolve(e);
+                        if (r != null && r.isFile()) { hit = r; break; }
+                    } catch (Exception be) {
+                        log.warn("任务输入数据IginX恢复失败(refId): task={} {}", t.getId(), base, be);
+                    }
+                }
+                // 名称精确匹配兜底(旧部署入库未带refId;非admin时受owner过滤,尽力而为)
+                if (hit == null) {
+                    for (FileLibraryEntity e : fileLibraryMetaService.queryPage("data", base, null, null, null)) {
+                        if (e.getName() == null || !base.equalsIgnoreCase(e.getName())) continue;
+                        try {
+                            File r = fileBackupService.resolve(e);
+                            if (r != null && r.isFile()) { hit = r; break; }
+                        } catch (Exception be) {
+                            log.warn("任务输入数据IginX恢复失败(name): task={} {}", t.getId(), base, be);
+                        }
+                    }
+                }
+                if (hit != null) {
+                    switch (field) {
+                        case "trainingFile": t.setTrainingFile(hit.getAbsolutePath()); break;
+                        case "testFile": t.setTestFile(hit.getAbsolutePath()); break;
+                        case "historyFile": t.setHistoryFile(hit.getAbsolutePath()); break;
+                        case "historyTestFile": t.setHistoryTestFile(hit.getAbsolutePath()); break;
+                        case "identificationFile": t.setIdentificationFile(hit.getAbsolutePath()); break;
+                        case "validationFile": t.setValidationFile(hit.getAbsolutePath()); break;
+                        default: break;
+                    }
+                    dirty = true;
+                    n++;
+                    log.info("任务输入数据已从IginX备份恢复: task={} {} -> {}", t.getId(), field, hit);
+                }
+            } catch (Exception e) {
+                log.warn("任务输入数据恢复失败: task={} {}", t.getId(), field, e);
+            }
+        }
+        if (dirty) {
+            try { saveTask(t); } catch (Exception ignore) { }
+        }
+        return n;
+    }
+
+    /** 文件库指定类目(data/model)中本地缺失的条目按 IginX 分块备份恢复;返回恢复条数。
+     *  供低频入口(UQ先验扫描/模型成果页等)调用,重新部署后文件库副本自动还原。 */
+    public int ensureLibraryFilesRestored(String projectId, String category) {
+        if (fileLibraryMetaService == null || fileBackupService == null) return 0;
+        int n = 0;
+        try {
+            for (FileLibraryEntity e : fileLibraryMetaService.queryPage(category, null, null, null, null)) {
+                if (e.getPath() == null) continue;
+                if (new File(e.getPath()).isFile()) continue;
+                try {
+                    File r = fileBackupService.resolve(e);
+                    if (r != null && r.isFile()) {
+                        n++;
+                        log.info("文件库文件已从IginX备份恢复: {} ({})", e.getName(), category);
+                    }
+                } catch (Exception be) {
+                    log.warn("文件库条目IginX恢复失败: {}", e.getName(), be);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("文件库批量恢复失败: project={} category={}", projectId, category, e);
+        }
+        return n;
     }
 }

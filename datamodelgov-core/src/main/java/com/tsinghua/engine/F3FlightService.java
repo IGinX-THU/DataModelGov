@@ -444,6 +444,7 @@ public class F3FlightService {
 
     /** F3 执行(B 阶段): run(确认凭据+父模型);evolution 为整批编排(适配器内自动确认)。 */
     public EngineModels.ModelingTask run(EngineModels.ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         boolean evo = "evolution".equals(task.getKind());
         if (evo && (task.getIdentificationFile() == null || task.getIdentificationFile().trim().isEmpty())) {
@@ -786,6 +787,8 @@ public class F3FlightService {
      *  sourceStage=2p4时sourceWorkbook为概率先验=对应路线的2p4参数化交付;
      *  TC24 UQ路径(要求point_id稳态均值表)不适用于自演化,勿混用。 */
     public EngineModels.ModelingTask runEvolutionUq(EngineModels.ModelingTask task, String method) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
+        store.ensureLibraryFilesRestored(task.getProjectId(), "data"); // 文件库副本缺失时批量从IginX还原(UQ先验/交付来源)
         final String key = task.getId();
         if (!EngineModels.ModelingTask.ST_COMPLETED.equals(task.getStatus())) {
             throw new IOException("请先完成自演化建模并交付模型,再发起不确定性评估");
@@ -811,7 +814,9 @@ public class F3FlightService {
         EngineModels.EngineProject pj = store.getProject(task.getProjectId());
         File jobDir = (pj != null && pj.getWorkdir() != null && !pj.getWorkdir().isEmpty())
                 ? new File(pj.getWorkdir(), "job") : null;
-        File[] priorCandidates = resolveUqPriorCandidates(programDirProbe, jobDir);
+        File[] priorCandidates = resolveUqPriorCandidates(programDirProbe, jobDir,
+                (pj != null && pj.getWorkdir() != null && !pj.getWorkdir().isEmpty())
+                        ? new File(pj.getWorkdir(), "files/data") : null);
         // 节点一致性合同(sht_f34_prior local_match_entry_nodes):先验健康曲线坐标须与当前模型
         // 完全一致(1e-9),否则物理上不可用。后验Manifest的deterministic_workbook_sha256=
         // 其对应确定性工作簿指纹,与演化起点2p4根模型SHA相等才保证同节点网格
@@ -985,20 +990,32 @@ public class F3FlightService {
                 call.put("resultFile", new File(adapterDir, "uq-run-result.json").getAbsolutePath().replace('\\', '/'));
                 setUqMessage(task.getProjectId(), key, "UQ评估执行中(方法 " + m + ")");
                 runEvolutionAdapter(adapterDir, task, key, call, "uq-run");
-                // ③ uqstatus读取区间状态与交付Excel路径,不覆盖确定性估计值
+                // ③ 区间状态与交付Excel路径回填:MATLAB 走 uqstatus(读持久化控制状态);
+                // C++ 无 uqstatus 动作(照调会经 resolveFeature 落进默认演化编排真跑辨识),
+                // 交付直接扫输出目录——C++ f3_uq 交付为 <outputRoot>/3p4_r1_uq_delivery.xlsx。
                 Map<String, Object> uqRes = new LinkedHashMap<>();
-                try {
-                    Map<String, Object> stCall = new LinkedHashMap<>();
-                    stCall.put("action", "uqstatus");
-                    stCall.put("uqDirectory", uqDir.getAbsolutePath().replace('\\', '/'));
-                    stCall.put("resultFile", new File(adapterDir, "uq-status-result.json").getAbsolutePath().replace('\\', '/'));
-                    Map<String, Object> st = runEvolutionAdapter(adapterDir, task, key, stCall, "uq-status");
-                    uqRes.put("intervalStatus", st.get("intervalStatus"));
-                    uqRes.put("workbook", st.get("workbook"));
-                    if (st.get("state") instanceof Map) {
-                        uqRes.put("stateStatus", ((Map<?, ?>) st.get("state")).get("status"));
+                if (modelingRunnerFactory.cppActive()) {
+                    uqRes.put("intervalStatus", "completed");
+                    File wbCpp = findDelivery(uqDir);
+                    if (wbCpp != null) uqRes.put("workbook", wbCpp.getAbsolutePath().replace('\\', '/'));
+                } else {
+                    try {
+                        Map<String, Object> stCall = new LinkedHashMap<>();
+                        stCall.put("action", "uqstatus");
+                        stCall.put("uqDirectory", uqDir.getAbsolutePath().replace('\\', '/'));
+                        stCall.put("resultFile", new File(adapterDir, "uq-status-result.json").getAbsolutePath().replace('\\', '/'));
+                        Map<String, Object> st = runEvolutionAdapter(adapterDir, task, key, stCall, "uq-status");
+                        uqRes.put("intervalStatus", st.get("intervalStatus"));
+                        uqRes.put("workbook", st.get("workbook"));
+                        if (st.get("state") instanceof Map) {
+                            uqRes.put("stateStatus", ((Map<?, ?>) st.get("state")).get("status"));
+                        }
+                    } catch (Exception ignore) { }
+                    if (!uqRes.containsKey("workbook")) {
+                        File wb = findDelivery(uqDir);
+                        if (wb != null) uqRes.put("workbook", wb.getAbsolutePath().replace('\\', '/'));
                     }
-                } catch (Exception ignore) { }
+                }
                 EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), key);
                 tk.setUqStatus("COMPLETED");
                 tk.setUqFinishedAt(System.currentTimeMillis());
@@ -1081,6 +1098,8 @@ public class F3FlightService {
      * 不改交付包任何 .m 文件:复用Java运行时生成的 dmg_f3_task.m 适配器的 otherwise 分支。
      */
     public EngineModels.ModelingTask runFlightSteadyUq(EngineModels.ModelingTask task, String method) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
+        store.ensureLibraryFilesRestored(task.getProjectId(), "data"); // 文件库副本缺失时批量从IginX还原(UQ先验/交付来源)
         final String key = task.getId();
         if (!"flight_steady".equals(task.getKind())) {
             throw new IOException("仅稳态飞参建模支持F3独立UQ评估");
@@ -1097,18 +1116,30 @@ public class F3FlightService {
         // MATLAB(UQ适配器)从 resultDirectory 读 result.mat/f3_execution_plan.json;
         // C++ 引擎(f3_stage4)只写 f3_result_manifest.json 与 delivery/model.xlsx,
         // 且 f3_uq 不读 resultDirectory——C++ 模式不能拿 MATLAB 交付清单卡住 UQ。
-        String[] needed = modelingRunnerFactory.cppActive()
+        // 重新部署覆盖 project/ 后 runDir 整树丢失,但交付Excel已随任务入文件库(IginX分块):
+        // cpp 下交付清单缺失只降级为提示(先验改由文件库副本继续),不再硬拒。
+        boolean cppUq = modelingRunnerFactory.cppActive();
+        String[] needed = cppUq
                 ? new String[]{"f3_result_manifest.json", "delivery/model.xlsx"}
                 : new String[]{"result.mat", "f3_result_manifest.json",
                    "f3_execution_plan.json", "delivery/model.xlsx"};
         for (String need : needed) {
             if (!new File(runDirFile, need).isFile()) {
+                if (cppUq) {
+                    emitLog(task.getId(), "C++ UQ: 建模交付 " + need + " 缺失(重新部署或目录已清理);"
+                            + "概率先验将改由文件库副本提供,继续评估");
+                    break;
+                }
                 throw new IOException("建模交付不完整,缺少 " + need + ";请重新执行稳态飞参建模后再评估");
             }
         }
         if (task.getConfirmationFile() == null || task.getConfirmationFile().trim().isEmpty()
                 || !new File(task.getConfirmationFile().replace('\\', '/')).isFile()) {
-            throw new IOException("缺少建模阶段冻结的确认凭据(confirmation_receipt.mat);请重新执行数据意图确认");
+            // C++ 合同无凭据文件(uq.confirmationFile 传空),重新部署后MATLAB凭据缺失不挡cpp评估
+            if (!cppUq) {
+                throw new IOException("缺少建模阶段冻结的确认凭据(confirmation_receipt.mat);请重新执行数据意图确认");
+            }
+            emitLog(task.getId(), "C++ UQ: 确认凭据缺失,按C++合同跳过凭据校验");
         }
         if (task.getIdentificationFile() == null || task.getIdentificationFile().trim().isEmpty()) {
             throw new IOException("缺少飞参训练数据(identificationFile)");
@@ -1130,7 +1161,9 @@ public class F3FlightService {
         EngineModels.EngineProject pj = store.getProject(task.getProjectId());
         File jobDir = (pj != null && pj.getWorkdir() != null && !pj.getWorkdir().isEmpty())
                 ? new File(pj.getWorkdir(), "job") : null;
-        File[] candidates = resolveUqPriorCandidates(programCopy, jobDir);
+        File[] candidates = resolveUqPriorCandidates(programCopy, jobDir,
+                (pj != null && pj.getWorkdir() != null && !pj.getWorkdir().isEmpty())
+                        ? new File(pj.getWorkdir(), "files/data") : null);
         String parentSha = null;
         File manifestJson = findManifest(runDirFile);
         if (manifestJson != null) {
@@ -1406,10 +1439,18 @@ public class F3FlightService {
      *  确定性交付(2p4_deterministic_*.xlsx)没有样本表,不能作先验。
      *  优先级:①用户工作目录程序包MiddleData自带后验(随交付分发,工程验证用)
      *  ②项目任务uq-output产物。候选须formal_status含ACCEPTED;sourceMethod取先验实测method_id。 */
-    private File[] resolveUqPriorCandidates(File programCopy, File projectJobDir) {
+    private File[] resolveUqPriorCandidates(File programCopy, File projectJobDir, File... extraRoots) {
         java.util.List<File> out = new ArrayList<>();
-        // programCopy即程序目录(m_program_adaptive_tune),MiddleData在其内;项目job目录含各任务uq-output产物
-        File[] roots = {new File(programCopy, "MiddleData"), projectJobDir};
+        // programCopy即程序目录(m_program_adaptive_tune),MiddleData在其内;项目job目录含各任务uq-output产物;
+        // 文件库files/data为重新部署后的恢复来源(交付Excel登记时已分块备份,缺失可从IginX还原)
+        java.util.List<File> roots = new ArrayList<>();
+        roots.add(new File(programCopy, "MiddleData"));
+        roots.add(projectJobDir);
+        if (extraRoots != null) {
+            for (File r : extraRoots) {
+                if (r != null) roots.add(r);
+            }
+        }
         for (File root : roots) {
             if (!root.isDirectory()) continue;
             try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(root.toPath(), 7)) {

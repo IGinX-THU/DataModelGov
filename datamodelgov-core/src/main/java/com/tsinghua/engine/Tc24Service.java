@@ -239,6 +239,7 @@ public class Tc24Service {
      * 启动辨识任务(异步):准备工作副本 → 生成适配器与配置 → MATLAB 执行 → 结果写回任务。
      */
     public ModelingTask runIdentification(ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         final java.util.concurrent.atomic.AtomicLong genRef =
                 runGens.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicLong());
@@ -1655,6 +1656,7 @@ public class Tc24Service {
      * 在tc27目录形成preview identity;配置并执行更新(execute=true)在同一目录复用05结果跑06。
      */
     public EngineModels.ModelingTask startTc27Prepare(EngineModels.ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         task.setStatus(EngineModels.ModelingTask.ST_PREPARING);
         task.setStartedAt(System.currentTimeMillis()); // 准备也是一次执行动作:否则完成回READY后会被判为空闲草稿,运行记录行被清理
@@ -1670,6 +1672,7 @@ public class Tc24Service {
 
     /** TC27执行更新(execute=true,复用preview):06辨识后交付更新模型Excel。 */
     public EngineModels.ModelingTask startTc27Run(EngineModels.ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         task.setStatus(EngineModels.ModelingTask.ST_RUNNING);
         task.setMessage("TC27模型更新执行中(06稳态调度辨识)");
@@ -1946,6 +1949,7 @@ public class Tc24Service {
 
     /** TC27瞬态准备:Start_TC27_TransientModelUpdate_01(preview=true)事件选段+05准备;outputDirectory由程序自建。 */
     public EngineModels.ModelingTask startTc27TransientPrepare(EngineModels.ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         task.setStatus(EngineModels.ModelingTask.ST_PREPARING);
         task.setStartedAt(System.currentTimeMillis()); // 同稳态准备:避免完成回READY后运行记录行被清理
@@ -1960,6 +1964,7 @@ public class Tc24Service {
 
     /** TC27瞬态执行(execute=true):复用preview跑07瞬态辨识,交付组合瞬态模型。 */
     public EngineModels.ModelingTask startTc27TransientRun(EngineModels.ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         task.setStatus(EngineModels.ModelingTask.ST_RUNNING);
         task.setMessage("TC27瞬态辨识执行中(07)");
@@ -2144,6 +2149,7 @@ public class Tc24Service {
      * 真实解析训练/测试 Excel 的工况分组(clusterSpan 等),结果回填 task.conditions。
      */
     public ModelingTask runPrepare(ModelingTask task) throws IOException {
+        store.ensureTaskInputFiles(task); // 输入数据缺失(重新部署)时先从IginX分块备份恢复
         final String key = task.getId();
         // 准备也是一次MATLAB执行动作:立即落PREPARING+startedAt,运行记录行同步显示"准备中",完成后回"空闲"
         task.setStatus(ModelingTask.ST_PREPARING);
@@ -2400,10 +2406,21 @@ public class Tc24Service {
         final String posteriorFile;
         if (rec.getUqRecordId() != null && !rec.getUqRecordId().isEmpty()) {
             EngineModels.UqRecord uq = store.getUqRecord(pid, rec.getUqRecordId());
-            if (uq == null || uq.getDeliveryFile() == null) {
-                throw new IOException("所选UQ记录不存在或尚无交付文件;区间需来自实际计算,不能移植");
+            if (uq == null) {
+                throw new IOException("所选UQ记录不存在;区间需来自实际计算,不能移植");
             }
-            posteriorFile = uq.getDeliveryFile();
+            File uqDel = null;
+            if (uq.getDeliveryFile() != null && new File(uq.getDeliveryFile()).isFile()) {
+                uqDel = new File(uq.getDeliveryFile());
+            } else {
+                // 存量已完成记录 deliveryFile 空(旧版C++路径未回填):按任务目录/文件库定位交付并回写
+                try { uqDel = findUqDeliveryForRecord(pid, uq); } catch (Exception ignore) { }
+            }
+            if (uqDel == null || !uqDel.isFile()) {
+                throw new IOException("所选UQ记录尚无交付文件;区间需来自实际计算,不能移植"
+                        + "(请先确认该评估已完成并产出交付Excel)");
+            }
+            posteriorFile = uqDel.getAbsolutePath();
         } else {
             posteriorFile = null;
         }
