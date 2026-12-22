@@ -380,9 +380,12 @@ public class Tc24Service {
         if (Boolean.TRUE.equals(uqCancelPending.get(taskId + ":uq"))) return false; // 已挂起取消,交给执行线程落终态
         // 启动保护窗:UQ 受理后先落 PREPARING 再准备程序副本/配置(数十秒),此间 runner 尚未注册;
         // 若此时 /status 轮询进来,reconcile 会把"真在准备"误判为会话中断。真正的陈旧状态是
-        // 服务重启遗留,uqStartedAt 必在过去;故启动后 10 分钟内的执行态不动。
-        if (task.getUqStartedAt() != null
-                && System.currentTimeMillis() - task.getUqStartedAt() < 10 * 60 * 1000L) return false;
+        // 服务重启遗留,开始时间必在过去;故启动后 10 分钟内的执行态不动。
+        // 开始时间优先 task.uqStartedAt,缺失时用同 runId 的 UqRecord.startedAt 兜底;两者都缺
+        // 视为无法判定新鲜度,按"新发起"跳过对账(宁可晚重置,不可误杀刚发起的评估)。
+        Long startedAt = task.getUqStartedAt();
+        if (startedAt == null) startedAt = uqStartedAtFromRecord(task);
+        if (startedAt == null || System.currentTimeMillis() - startedAt < 10 * 60 * 1000L) return false;
         try {
             EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), taskId);
             if (tk != null && ("EXECUTING".equals(tk.getUqStatus()) || "PREPARING".equals(tk.getUqStatus()))) {
@@ -397,6 +400,19 @@ public class Tc24Service {
             }
         } catch (IOException ignore) { }
         return false;
+    }
+
+    /** task 档案缺 uqStartedAt 时,从同 runId 的UQ记录取开始时间为对账保护窗兜底。 */
+    private Long uqStartedAtFromRecord(EngineModels.ModelingTask task) {
+        if (task.getUqRunId() == null || task.getUqRunId().isEmpty()) return null;
+        try {
+            for (EngineModels.UqRecord r : store.listUqRecords(task.getProjectId())) {
+                if (task.getUqRunId().equals(r.getRunId()) && r.getStartedAt() != null) {
+                    return r.getStartedAt();
+                }
+            }
+        } catch (Exception ignore) { }
+        return null;
     }
 
     public boolean requestUqCancel(String projectId, String taskId) {
@@ -903,6 +919,9 @@ public class Tc24Service {
         task.setUqStatus("PREPARING");
         task.setUqMessage("准备UQ程序工作副本");
         task.setUqRunId(record.getRunId());
+        // 与 F3 两条 UQ 路径对齐:入口即落 uqStartedAt,否则前端首次/status轮询时
+        // reconcileStaleUq 用旧值/null 判定保护窗失效,把刚发起的评估误判为"会话中断"。
+        task.setUqStartedAt(System.currentTimeMillis());
         store.saveTask(task);
         // UQ 日志缓冲:emitLog 依赖它,缺了日志会被静默丢弃(前端只见"等待日志输出...")
         logBuffers.put(key, new ArrayList<>());
@@ -1093,6 +1112,8 @@ public class Tc24Service {
         task.setUqStatus("PREPARING");
         task.setUqMessage("准备TC27 UQ评估(合同与输入核对)");
         task.setUqRunId(record.getRunId());
+        // 入口即落 uqStartedAt:避免首次/status轮询用旧时间戳误判"会话中断"(与 TC24/F3 同口径)
+        task.setUqStartedAt(System.currentTimeMillis());
         store.saveTask(task);
         logBuffers.put(key, new ArrayList<>());
         uqCancelPending.remove(key + ":uq");

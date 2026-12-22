@@ -1,6 +1,8 @@
 #!/bin/bash
 
 # Data Model Governance - Linux/macOS Startup Script
+# export JAVA_HOME=/data/usershare/opt/jdk1.8.0_481
+# export PATH=$JAVA_HOME/bin:$PATH
 # For manually extracted deployment package
 
 echo "=========================================="

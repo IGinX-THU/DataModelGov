@@ -28,10 +28,16 @@ public class EngineTaskRecordService extends IginxListService<EngineTaskRecordEn
     @Override
     protected Long rowKeyOf(EngineTaskRecordEntity row) { return row.getCreateTime(); }
 
+    public void upsertFromTask(EngineModels.ModelingTask t) throws Exception {
+        upsertFromTask(t, null);
+    }
+
     /** 任务档案同步到清单行(新任务建行,已有按 taskId 覆写;createTime 列必须非空)。
+     *  archiveJson 为 task.json 全文备份,与摘要行同写同存;传 null 时保留已有行归档,
+     *  避免运行记录回填/阶段行覆写把已备份的档案清掉。
      *  只增不删:凡执行过MATLAB动作(准备/辨识/评估,以startedAt或prepMessage为痕迹)都保留记录行;
      *  仅"创建后从未执行任何动作"的草稿跳过写入,不做任何删除。 */
-    public void upsertFromTask(EngineModels.ModelingTask t) throws Exception {
+    public void upsertFromTask(EngineModels.ModelingTask t, String archiveJson) throws Exception {
         boolean hasAction = t.getStartedAt() != null
                 || (t.getPrepMessage() != null && !t.getPrepMessage().trim().isEmpty());
         boolean idle = "READY".equals(t.getStatus()) && !hasAction;
@@ -54,12 +60,15 @@ public class EngineTaskRecordService extends IginxListService<EngineTaskRecordEn
             row = new EngineTaskRecordEntity();
             row.setOwner(exist.getOwner() == null ? AuthUtil.getCurrentUsername() : exist.getOwner());
         }
+        String archive = (archiveJson != null && !archiveJson.isEmpty())
+                ? archiveJson : (exist == null ? null : exist.getArchiveJson());
         row.setId(ts).setCreateTime(ts) // ORDER BY createTime遇null值IginX服务端会NPE,必须非空
                 .setProjectId(t.getProjectId()).setTaskId(t.getId()).setKind(t.getKind())
                 .setTransientMode(Boolean.TRUE.equals(t.getTransientMode()) ? "1" : null)
                 .setName(t.getName()).setRunId(t.getRunId()).setStatus(t.getStatus())
                 .setErrorKind(t.getErrorKind()).setMessage(t.getMessage())
-                .setStartTime(t.getStartedAt()).setEndTime(t.getFinishedAt());
+                .setStartTime(t.getStartedAt()).setEndTime(t.getFinishedAt())
+                .setArchiveJson(archive);
         iginxClient.getWriteClient().writeMeasurement(row);
     }
 
@@ -67,6 +76,8 @@ public class EngineTaskRecordService extends IginxListService<EngineTaskRecordEn
     public void upsertRow(EngineTaskRecordEntity row) throws Exception {
         EngineTaskRecordEntity exist = queryByKey(row.getProjectId(), row.getTaskId());
         if (exist != null && (exist.getId() == null || exist.getCreateTime() == null)) exist = null;
+        // 阶段行(UQ/预测等)不带归档时保留 saveTask 已写入的 task.json 全文,避免覆写丢备份
+        if (row.getArchiveJson() == null && exist != null) row.setArchiveJson(exist.getArchiveJson());
         long ts;
         if (exist == null) {
             ts = row.getCreateTime() != null ? row.getCreateTime() : System.currentTimeMillis();
@@ -80,5 +91,11 @@ public class EngineTaskRecordService extends IginxListService<EngineTaskRecordEn
         }
         row.setId(ts).setCreateTime(ts);
         iginxClient.getWriteClient().writeMeasurement(row);
+    }
+
+    /** 读取任务档案备份(本地 task.json 丢失时由 EngineProjectStore.getTask 恢复)。 */
+    public String queryArchiveJson(String projectId, String taskId) {
+        EngineTaskRecordEntity row = queryByKey(projectId, taskId);
+        return row == null ? null : row.getArchiveJson();
     }
 }

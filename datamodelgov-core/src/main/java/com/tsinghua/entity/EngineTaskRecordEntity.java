@@ -78,4 +78,10 @@ public class EngineTaskRecordEntity {
     @ApiModelProperty(value = "任务创建时间(毫秒)")
     @Field(name = "createTime")
     private Long createTime;
+
+    /** 任务档案 task.json 全文备份:与运行记录行同写同存,本地档案随重新部署/工作目录变更丢失时,
+     *  getTask() 从本字段恢复到原路径,避免"记录行在、档案没了"导致任务全部消失。 */
+    @ApiModelProperty(value = "任务档案JSON全文(IginX备份,本地丢失时恢复)")
+    @Field(name = "archiveJson")
+    private String archiveJson;
 }

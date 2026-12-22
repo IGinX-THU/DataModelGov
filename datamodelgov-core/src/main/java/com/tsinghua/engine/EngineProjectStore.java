@@ -9,6 +9,7 @@ import org.springframework.stereotype.Service;
 import javax.annotation.PostConstruct;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -404,8 +405,11 @@ public class EngineProjectStore {
         }
         File dir = taskDir(t.getProjectId(), t.getId());
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建任务目录: " + dir);
-        mapper.writerWithDefaultPrettyPrinter().writeValue(new File(dir, "task.json"), t);
-        syncTaskRecord(t);
+        // 一次序列化同时用于落盘与IginX备份,保证本地档案与记录行归档完全一致;
+        // 重新部署覆盖project/后,getTask() 可从记录行把档案恢复回原路径。
+        String archiveJson = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(t);
+        Files.write(new File(dir, "task.json").toPath(), archiveJson.getBytes(StandardCharsets.UTF_8));
+        syncTaskRecord(t, archiveJson);
         registerTaskArtifactsToLibrary(t); // 工作流产出的Excel沉淀进文件库,供下游训练数据下拉选择
         return t;
     }
@@ -493,10 +497,11 @@ public class EngineProjectStore {
         return new File(path).getName();
     }
 
-    /** 任务档案同步到运行记录表(engine_task_records,SQL分页查询源);失败仅告警,不影响任务保存。 */
-    private void syncTaskRecord(ModelingTask t) {
+    /** 任务档案同步到运行记录表(engine_task_records,SQL分页查询源)并备份task.json全文;
+     *  失败仅告警,不影响任务保存。 */
+    private void syncTaskRecord(ModelingTask t, String archiveJson) {
         try {
-            taskRecordService.upsertFromTask(t);
+            taskRecordService.upsertFromTask(t, archiveJson);
         } catch (Exception e) {
             log.warn("运行记录同步失败: task={} status={}", t.getId(), t.getStatus(), e);
         }
@@ -504,7 +509,23 @@ public class EngineProjectStore {
 
     public ModelingTask getTask(String projectId, String taskId) throws IOException {
         File f = new File(taskDir(projectId, taskId), "task.json");
-        if (!f.exists()) return null;
+        if (!f.isFile()) {
+            // 本地档案丢失(重新部署覆盖project/、工作目录变更等)时,从IginX运行记录行的
+            // archiveJson 恢复到原路径,再正常解析;这样运行记录列表的点开/状态查询自动恢复。
+            String archiveJson = null;
+            try {
+                archiveJson = taskRecordService.queryArchiveJson(projectId, taskId);
+            } catch (Exception e) {
+                log.warn("读取IginX任务档案备份失败: {} / {}", projectId, taskId, e);
+            }
+            if (archiveJson == null || archiveJson.trim().isEmpty()) return null;
+            File dir = f.getParentFile();
+            if (dir != null && !dir.exists() && !dir.mkdirs()) {
+                throw new IOException("无法重建任务档案目录: " + dir);
+            }
+            Files.write(f.toPath(), archiveJson.getBytes(StandardCharsets.UTF_8));
+            log.info("任务档案已从IginX备份恢复: {} / {}", projectId, taskId);
+        }
         return mapper.readValue(f, ModelingTask.class);
     }
 

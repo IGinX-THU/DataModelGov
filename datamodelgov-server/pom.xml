@@ -127,72 +127,62 @@
                 </configuration>
             </plugin>
 
-            <!-- 复制JDK（双平台支持） -->
+            <!-- 预置双平台 JRE 校验：jdk-windows / jdk-linux 已提前解压到 src/main/jdk/，
+                 assembly 直接打包这两个目录；构建不再依赖本机 JAVA_HOME/PATH 拷贝或解压。
+                 这里只做完整性校验，缺文件时立即失败，避免打出不含 JRE 的发行包。
+                 同时准备内置交付程序树(matlab/delivery/programs)：源码树该目录被 .gitignore 忽略，
+                 每次打包从 program/Delivery_V1_20261102_R065/程序/programs 整树复制到
+                 target/classes，确保 jar 内含 C_runtime / m_program_adaptive_tune / AFO_V_2，
+                 目标机新项目首次任务可从 jar 解压补齐(否则报"jar 内未找到完整C工程")。 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-antrun-plugin</artifactId>
                 <version>3.1.0</version>
                 <executions>
                     <execution>
-                        <id>copy-jdk-windows</id>
-                        <phase>prepare-package</phase>
+                        <id>verify-prebuilt-jre</id>
+                        <phase>validate</phase>
                         <goals>
                             <goal>run</goal>
                         </goals>
                         <configuration>
                             <target>
-                                <!-- 创建Windows JDK目录 -->
-                                <mkdir dir="${project.build.directory}/jdk-windows"/>
-
-                                <echo message="Copying Windows JDK..."/>
-
-                                <!-- 复制Windows JDK -->
-                                <copy todir="${project.build.directory}/jdk-windows" verbose="true" failonerror="true">
-                                    <fileset dir="${java.home}">
-                                        <include name="bin/**/*"/>
-                                        <include name="lib/**/*"/>
-                                        <include name="release"/>
-                                        <include name="COPYRIGHT"/>
-                                        <include name="LICENSE"/>
-                                        <include name="README.html"/>
-                                        <include name="THIRDPARTYLICENSEREADME*.txt"/>
-                                        <exclude name="**/src/**"/>
-                                        <exclude name="**/demo/**"/>
-                                        <exclude name="**/sample/**"/>
-                                        <exclude name="**/man/**"/>
-                                        <exclude name="**/db/**"/>
-                                        <exclude name="**/include/**"/>
-                                        <exclude name="**/jmods/**"/>
-                                    </fileset>
-                                </copy>
-
-                                <echo message="Windows JDK successfully copied"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-windows/bin/java.exe" property="jre.windows.ok"/>
+                                <fail unless="jre.windows.ok" message="缺少预置 Windows JRE: src/main/jdk/jdk-windows/bin/java.exe"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-linux/bin/java" property="jre.linux.ok"/>
+                                <fail unless="jre.linux.ok" message="缺少预置 Linux JRE: src/main/jdk/jdk-linux/bin/java"/>
+                                <echo message="Prebuilt JREs verified: jdk-windows + jdk-linux (Temurin 8u514)"/>
                             </target>
                         </configuration>
                     </execution>
                     <execution>
-                        <id>copy-jdk-linux</id>
-                        <phase>prepare-package</phase>
+                        <id>stage-delivery-programs</id>
+                        <phase>process-resources</phase>
                         <goals>
                             <goal>run</goal>
                         </goals>
                         <configuration>
                             <target>
-                                <!-- 内置真实 Linux JRE8（Temurin，glibc 2.17 基线，兼容麒麟 V10/Ubuntu18.04+）。
-                                     来源: src/main/jdk/jre8-linux-x64.tar.gz，解压提升顶层目录到 jdk-linux/ -->
-                                <mkdir dir="${project.build.directory}/jdk-linux"/>
-                                <delete includeemptydirs="true">
-                                    <fileset dir="${project.build.directory}/jdk-linux" includes="**/*"/>
-                                </delete>
-                                <untar src="${project.basedir}/src/main/jdk/jre8-linux-x64.tar.gz"
-                                       dest="${project.build.directory}/jdk-tmp" compression="gzip"/>
-                                <copy todir="${project.build.directory}/jdk-linux">
-                                    <fileset dir="${project.build.directory}/jdk-tmp"/>
-                                    <cutdirsmapper dirs="1"/>
+                                <!-- programs:C_runtime + m_program_adaptive_tune + AFO_V_2,目标机新项目从 jar 解压补齐 -->
+                                <property name="delivery.programs.src" location="${project.basedir}/../program/Delivery_V1_20261102_R065/程序/programs"/>
+                                <property name="delivery.programs.dest" location="${project.build.outputDirectory}/matlab/delivery/programs"/>
+                                <available file="${delivery.programs.src}/C_runtime/Turboshaft-TS.mdl" property="delivery.cruntime.ok"/>
+                                <fail unless="delivery.cruntime.ok" message="交付程序树不完整(缺 C_runtime/Turboshaft-TS.mdl): ${delivery.programs.src}"/>
+                                <mkdir dir="${delivery.programs.dest}"/>
+                                <copy todir="${delivery.programs.dest}" overwrite="true">
+                                    <fileset dir="${delivery.programs.src}"/>
                                 </copy>
-                                <delete dir="${project.build.directory}/jdk-tmp"/>
-                                <chmod dir="${project.build.directory}/jdk-linux/bin" includes="*" perm="755"/>
-                                <echo message="Embedded Linux JRE8 unpacked: ${project.build.directory}/jdk-linux"/>
+                                <echo message="Delivery programs staged: ${delivery.programs.dest} (C_runtime + m_program_adaptive_tune + AFO_V_2)"/>
+                                <!-- examples:项目文件库示例(F3/TC24/TC27/Stage4),否则初始化报"示例文件缺失,跳过" 0/N -->
+                                <property name="delivery.examples.src" location="${project.basedir}/../program/Delivery_V1_20261102_R065/程序/examples"/>
+                                <property name="delivery.examples.dest" location="${project.build.outputDirectory}/matlab/delivery/examples"/>
+                                <available file="${delivery.examples.src}/F3/raw_training/flight_data_3p1_identification_history.xlsx" property="delivery.examples.ok"/>
+                                <fail unless="delivery.examples.ok" message="交付示例树不完整: ${delivery.examples.src}"/>
+                                <mkdir dir="${delivery.examples.dest}"/>
+                                <copy todir="${delivery.examples.dest}" overwrite="true">
+                                    <fileset dir="${delivery.examples.src}"/>
+                                </copy>
+                                <echo message="Delivery examples staged: ${delivery.examples.dest}"/>
                             </target>
                         </configuration>
                     </execution>

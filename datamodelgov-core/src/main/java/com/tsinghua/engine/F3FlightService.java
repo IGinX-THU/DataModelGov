@@ -1452,9 +1452,12 @@ public class F3FlightService {
         if (!"EXECUTING".equals(st) && !"PREPARING".equals(st)) return false;
         if (running.get(key + ":uq") != null) return false; // 真在跑,不动
         // 启动保护窗:UQ 受理后准备阶段 runner 尚未注册,/status 轮询会把"真在准备"误判为
-        // 会话中断;真正陈旧态是服务重启遗留,uqStartedAt 必在过去。10 分钟内不动。
-        if (task.getUqStartedAt() != null
-                && System.currentTimeMillis() - task.getUqStartedAt() < 10 * 60 * 1000L) return false;
+        // 会话中断;真正陈旧态是服务重启遗留,开始时间必在过去。10 分钟内不动。
+        // 开始时间优先 task.uqStartedAt,缺失时用同 runId 的 UqRecord.startedAt 兜底;两者都缺
+        // 视为无法判定新鲜度,按"新发起"跳过对账(宁可晚重置,不可误杀刚发起的评估)。
+        Long startedAt = task.getUqStartedAt();
+        if (startedAt == null) startedAt = uqStartedAtFromRecord(task);
+        if (startedAt == null || System.currentTimeMillis() - startedAt < 10 * 60 * 1000L) return false;
         try {
             EngineModels.ModelingTask tk = store.getTask(task.getProjectId(), key);
             if (tk != null && ("EXECUTING".equals(tk.getUqStatus()) || "PREPARING".equals(tk.getUqStatus()))) {
@@ -1469,6 +1472,19 @@ public class F3FlightService {
             }
         } catch (IOException ignore) { }
         return false;
+    }
+
+    /** task 档案缺 uqStartedAt 时,从同 runId 的UQ记录取开始时间为对账保护窗兜底。 */
+    private Long uqStartedAtFromRecord(EngineModels.ModelingTask task) {
+        if (task.getUqRunId() == null || task.getUqRunId().isEmpty()) return null;
+        try {
+            for (EngineModels.UqRecord r : store.listUqRecords(task.getProjectId())) {
+                if (task.getUqRunId().equals(r.getRunId()) && r.getStartedAt() != null) {
+                    return r.getStartedAt();
+                }
+            }
+        } catch (Exception ignore) { }
+        return null;
     }
 
     /** 稳态飞参UQ取消:与自演化同一执行器登记表,语义别名便于Controller按kind分流。 */

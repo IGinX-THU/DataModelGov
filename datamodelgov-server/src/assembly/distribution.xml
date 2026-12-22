@@ -34,16 +34,17 @@
             </includes>
         </fileSet>
 
-        <!-- Windows JDK运行环境 -->
+        <!-- Windows JRE运行环境：预置目录，打包时不再从本机 JAVA_HOME/PATH 拷贝 -->
         <fileSet>
-            <directory>${project.build.directory}/jdk-windows</directory>
+            <directory>src/main/jdk/jdk-windows</directory>
             <outputDirectory>jdk-windows</outputDirectory>
         </fileSet>
-        
-        <!-- Linux JDK运行环境 -->
+
+        <!-- Linux JRE运行环境：预置目录（Temurin 8u514，glibc 2.17 基线） -->
         <fileSet>
-            <directory>${project.build.directory}/jdk-linux</directory>
+            <directory>src/main/jdk/jdk-linux</directory>
             <outputDirectory>jdk-linux</outputDirectory>
+            <fileMode>0755</fileMode>
         </fileSet>
 
         <!-- 配置文件 -->

@@ -5506,6 +5506,55 @@ window.Workbench = (() => {
             });
             return out;
         }
+        /** summary标量条带(MD要点与JSON标量共用)。 */
+        function summaryStrip(pairs) {
+            if (!pairs.length) return null;
+            const strip = h('div', { style: 'display:flex;gap:18px;flex-wrap:wrap;background:#f7fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 14px;margin-bottom:10px' });
+            pairs.slice(0, 8).forEach(([k, v]) => strip.appendChild(h('div', null,
+                h('div', { class: 'wb-hint', style: 'font-size:11px' }, k),
+                h('div', { style: 'font-weight:600' }, v == null ? '' : String(v)))));
+            return strip;
+        }
+        /** 阶段summary统一渲染:C++引擎产出stageXX_*_summary.json,MATLAB产出summary.md;
+         *  JSON标量走key-value条带、数组对象走表格,表格对象逐层展开,保持两引擎同屏可比。 */
+        function appendSummary(el, data, maxTables) {
+            if (!data || !data.content) return;
+            const txt = data.content;
+            const isJson = /\.json$/i.test(data.path || '') || /^\s*[{[]/.test(txt);
+            if (isJson) {
+                let obj = null;
+                try { obj = JSON.parse(txt); } catch (_) { }
+                if (obj && typeof obj === 'object') {
+                    const scalars = [], arrays = [];
+                    Object.keys(obj).forEach(k => {
+                        const v = obj[k];
+                        if (Array.isArray(v)) arrays.push([k, v]);
+                        else if (v && typeof v === 'object') return;
+                        else scalars.push([k, v]);
+                    });
+                    const strip = summaryStrip(scalars);
+                    if (strip) el.appendChild(strip);
+                    arrays.slice(0, maxTables || 2).forEach(([name, arr]) => {
+                        const rows = arr.filter(x => x && typeof x === 'object');
+                        if (!rows.length) return;
+                        const headers = Object.keys(rows[0]);
+                        el.appendChild(h('div', { class: 'wb-hint', style: 'margin:6px 0 2px' }, name));
+                        const t = h('table', { class: 'wb-table' }, h('tr', null, headers.map(x => h('th', null, x))));
+                        rows.slice(0, 30).forEach(r0 => t.appendChild(h('tr', null,
+                            headers.map(x => h('td', null, r0[x] == null ? '' : String(r0[x]))))));
+                        el.appendChild(t);
+                    });
+                    return;
+                }
+            }
+            const strip = summaryStrip(mdBullets(txt));
+            if (strip) el.appendChild(strip);
+            mdTables(txt).slice(0, maxTables || 2).forEach(tb => {
+                const t = h('table', { class: 'wb-table' }, h('tr', null, tb.headers.map(x => h('th', null, x))));
+                tb.rows.slice(0, 20).forEach(r0 => t.appendChild(h('tr', null, r0.map(x => h('td', null, x)))));
+                el.appendChild(t);
+            });
+        }
         function fmtSec(s) { const n = Number(s); if (isNaN(n)) return '—'; const m = Math.floor(n / 60); const r = Math.round(n % 60); return (m > 0 ? m + ' min ' : '') + (r < 10 && m > 0 ? '0' : '') + r + ' s'; }
         function ensureEcharts(cb) {
             if (window.echarts) { cb(window.echarts); return; }
@@ -5538,8 +5587,14 @@ window.Workbench = (() => {
          *  合同产物实际落在任务目录的 task/report_outputs/ 子层,匹配时剥离 task/ 前缀;
          *  返回值保留原始路径(调用方用它做 arts 前缀匹配与 artifactData 读取)。 */
         function stageDirOf(arts, prefix) {
-            const hit = p => p.replace(/^task\//, '').indexOf('report_outputs/' + prefix + '_') === 0;
+            const hit = p => {
+                const s = p.replace(/^task\//, '');
+                // MATLAB: report_outputs/matrix_2026xxxx ; C++引擎: report_outputs/matrix(无后缀)
+                return s === 'report_outputs/' + prefix
+                    || s.indexOf('report_outputs/' + prefix + '_') === 0;
+            };
             const dirs = arts.filter(a => a.dir && hit(a.path)).map(a => a.path).sort();
+            // 同名两种命名并存时优先取带后缀(历史MATLAB)的最新目录,否则取C++精确目录
             return dirs.length ? dirs[dirs.length - 1] : null;
         }
         const STAGE_DESC = { maps: '全部图生成与局域核对', design: '设计解与设计状态文件', matrix: '逐点矩阵与受约束调图', physics: '物理校核与扰动检查', continuous: '连续起停算例', thermal: '热效应与热浸校核' };
@@ -6486,7 +6541,8 @@ window.Workbench = (() => {
             const stageName = pstage.split('/').pop();
             const scopeDirs = arts.filter(a => a.dir && a.path.indexOf(pstage + '/') === 0 && a.path.indexOf('/', pstage.length + 1) < 0).map(a => ({ path: a.path, name: a.name }));
             const finalDir = (scopeDirs.find(d => /final/i.test(d.name)) || scopeDirs[0] || {}).path || pstage;
-            const sumF = arts.find(a => !a.dir && a.path.indexOf(pstage) === 0 && /matching_matrix_summary\.md$/i.test(a.path));
+            const sumF = arts.find(a => !a.dir && a.path.indexOf(pstage) === 0
+                && /(matching_matrix_summary\.md|stage05_matrix_summary\.json)$/i.test(a.path));
             const headWrap = h('div', null);
             const bar = h('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px' });
             const tableWrap = h('div', null);
@@ -6521,7 +6577,7 @@ window.Workbench = (() => {
             const paint = () => {
                 tableWrap.innerHTML = '';
                 const flt = statusSel.value;
-                if (!headers) { tableWrap.appendChild(h('div', { class: 'wb-empty' }, '未找到匹配矩阵CSV(final_matrix/matching_matrix.csv)')); return; }
+                if (!headers) { tableWrap.appendChild(h('div', { class: 'wb-empty' }, '未找到匹配矩阵CSV(matching_matrix.csv / low_speed_matrix.csv)')); return; }
                 const t = h('table', { class: 'wb-table' });
                 t.appendChild(h('tr', null, headers.map(x => h('th', null, x))));
                 let shown = 0;
@@ -6538,7 +6594,8 @@ window.Workbench = (() => {
                 if (rows.length > 400) tableWrap.appendChild(h('div', { class: 'wb-hint', style: 'margin:4px 0' }, '共 ' + rows.length + ' 点,仅展示前400;完整清单可导出CSV。'));
             };
             const loadCsv = (scope) => {
-                const f2 = arts.find(a => !a.dir && a.path.indexOf(scope) === 0 && /matching_matrix\.csv$/i.test(a.path));
+                const f2 = arts.find(a => !a.dir && a.path.indexOf(scope) === 0
+                    && /(matching_matrix|low_speed_matrix)\.csv$/i.test(a.path));
                 if (!f2) { headers = null; rows = []; window.__mmHeaders = []; window.__mmRows = []; paint(); return; }
                 artifactData(tid, f2.path).then(d2 => {
                     const lines = d2 && d2.content ? d2.content.split(/\r?\n/).filter(x => x.trim()) : [];
@@ -6551,16 +6608,7 @@ window.Workbench = (() => {
                 });
             };
             Promise.all([sumF ? artifactData(tid, sumF.path) : Promise.resolve(null)]).then(([sum]) => {
-                if (sum && sum.content) {
-                    const bl = mdBullets(sum.content);
-                    if (bl.length) {
-                        const strip = h('div', { style: 'display:flex;gap:18px;flex-wrap:wrap;background:#f7fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 14px;margin-bottom:10px' });
-                        bl.slice(0, 8).forEach(([k, v]) => strip.appendChild(h('div', null,
-                            h('div', { class: 'wb-hint', style: 'font-size:11px' }, k),
-                            h('div', { style: 'font-weight:600' }, v))));
-                        headWrap.appendChild(strip);
-                    }
-                }
+                if (sum) appendSummary(headWrap, sum, 1);
                 loadCsv(stageSelRef ? stageSelRef.value : finalDir);
                 if (stageSelRef) stageSelRef.addEventListener('change', () => { S.verif.detail = null; detailWrap.innerHTML = ''; loadCsv(stageSelRef.value); });
                 statusSel.addEventListener('change', paint);
@@ -6601,14 +6649,16 @@ window.Workbench = (() => {
         function renderContinuousView(el, tid, arts) {
             const dir = stageDirOf(arts, 'continuous');
             if (!dir) { el.appendChild(h('div', { class: 'wb-empty' }, '无continuous阶段产物;先执行连续起停阶段')); return; }
-            const caseDirs = arts.filter(a => a.dir && a.path.indexOf(dir + '/') === 0 && a.path.indexOf('/', dir.length + 1) < 0).map(a => a.path);
-            if (!caseDirs.length) { el.appendChild(h('div', { class: 'wb-empty' }, '该阶段尚无算例产物(可能未全部跑完)')); return; }
+            let caseDirs = arts.filter(a => a.dir && a.path.indexOf(dir + '/') === 0 && a.path.indexOf('/', dir.length + 1) < 0).map(a => a.path);
+            // C++引擎把9工况汇总成一张CSV直接放阶段目录根,无逐算例子目录;显示为一个汇总算例
+            if (!caseDirs.length) caseDirs = [dir];
             const caseNames = caseDirs.map(p => p.split('/').pop());
             const CN = { nominal: '标称', hot_ambient: '高温环境', cold_ambient: '低温环境', weak_starter: '弱起动机', slow_ignition: '慢点火', high_friction: '高摩擦', tailwind: '顺风', hot_soak: '热浸后重启', degraded: '性能退化' };
             if (S.verif.caseIdx >= caseDirs.length) S.verif.caseIdx = 0;
             const sel = h('select', null, caseDirs.map((p, i) =>
                 h('option', { value: i, selected: i === S.verif.caseIdx ? '' : null },
-                    '[' + (i + 1) + '/' + caseDirs.length + '] ' + (CN[caseNames[i]] || caseNames[i]))));
+                    '[' + (i + 1) + '/' + caseDirs.length + '] '
+                    + (CN[caseNames[i]] || (caseDirs.length === 1 ? '连续起停算例汇总' : caseNames[i])))));
             const info = h('div', null);
             const chart1 = h('div', { style: 'height:280px;margin:8px 0' });
             const chart2 = h('div', { style: 'height:280px;margin:8px 0' });
@@ -6626,31 +6676,33 @@ window.Workbench = (() => {
                 const cd = caseDirs[Number(sel.value)];
                 S.verif.caseIdx = Number(sel.value);
                 info.innerHTML = ''; chart1.innerHTML = ''; chart2.innerHTML = '';
-                const sumF = arts.find(a => !a.dir && a.path.indexOf(cd) === 0 && /summary\.md$/i.test(a.path));
-                const trF = arts.find(a => !a.dir && a.path.indexOf(cd) === 0 && /trace\.csv$/i.test(a.path));
+                const sumF = arts.find(a => !a.dir && a.path.indexOf(cd) === 0
+                    && /(summary\.md|stage06_continuous_summary\.json)$/i.test(a.path));
+                const trF = arts.find(a => !a.dir && a.path.indexOf(cd) === 0
+                    && /(trace\.csv|continuous_mission_summary\.csv)$/i.test(a.path));
                 Promise.all([sumF ? artifactData(tid, sumF.path) : Promise.resolve(null),
                              trF ? artifactData(tid, trF.path) : Promise.resolve(null)])
                     .then(([sum, tr]) => {
-                        if (sum && sum.content) {
-                            const bl = mdBullets(sum.content);
-                            if (bl.length) {
-                                const strip = h('div', { style: 'display:flex;gap:18px;flex-wrap:wrap;background:#f7fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 14px;margin-bottom:6px' });
-                                bl.slice(0, 8).forEach(([k, v]) => strip.appendChild(h('div', null,
-                                    h('div', { class: 'wb-hint', style: 'font-size:11px' }, k),
-                                    h('div', { style: 'font-weight:600' }, v))));
-                                info.appendChild(strip);
-                            }
-                            const tbs = mdTables(sum.content);
-                            if (tbs.length) {
-                                info.appendChild(h('div', { class: 'wb-hint', style: 'margin:4px 0' }, '阶段事件'));
-                                const t = h('table', { class: 'wb-table' }, h('tr', null, tbs[0].headers.map(x => h('th', null, x))));
-                                tbs[0].rows.slice(0, 30).forEach(r0 => t.appendChild(h('tr', null, r0.map(x => h('td', null, x)))));
-                                info.appendChild(t);
-                            }
+                        if (sum) {
+                            const before = info.childNodes.length;
+                            appendSummary(info, sum, 1);
+                            if (info.childNodes.length === before) info.appendChild(h('div', { class: 'wb-hint' }, '产物目录:' + cd));
                         } else info.appendChild(h('div', { class: 'wb-hint' }, '产物目录:' + cd));
-                        if (tr && tr.content) drawTraces(tr.content);
-                        else chart1.appendChild(h('div', { class: 'wb-empty' }, '无轨迹CSV(轨迹数据随任务保留)'));
+                        if (tr && tr.content) {
+                            if (/continuous_mission_summary\.csv$/i.test(tr.path)) drawMissionTable(info, tr.content);
+                            else drawTraces(tr.content);
+                        } else chart1.appendChild(h('div', { class: 'wb-empty' }, '无逐时刻轨迹CSV(可能仅有工况汇总表)'));
                     });
+            };
+            /** C++引擎工况汇总CSV(非时序轨迹):渲染成表格,不套时序曲线。 */
+            const drawMissionTable = (target, csvText) => {
+                const lines = csvText.split(/\r?\n/).filter(x => x.trim());
+                if (lines.length < 2) return;
+                const headers = lines[0].split(',');
+                const t = h('table', { class: 'wb-table' }, h('tr', null, headers.map(x => h('th', null, x))));
+                lines.slice(1).slice(0, 30).forEach(l => t.appendChild(h('tr', null, l.split(',').map(x => h('td', null, x)))));
+                target.appendChild(h('div', { class: 'wb-hint', style: 'margin:8px 0 2px' }, '连续起停工况汇总(标称/高低温/弱起动机/慢点火/高摩擦/高惯量/高负载/综合不利)'));
+                target.appendChild(t);
             };
             const drawTraces = (csvText) => {
                 const lines = csvText.split(/\r?\n/).filter(x => x.trim());
@@ -6701,18 +6753,11 @@ window.Workbench = (() => {
         function renderThermalView(el, tid, arts) {
             const dir = stageDirOf(arts, 'thermal');
             if (!dir) { el.appendChild(h('div', { class: 'wb-empty' }, '无thermal阶段产物;先执行热效应与热浸阶段(需提供热资产)')); return; }
-            const sumF = arts.find(a => !a.dir && a.path.indexOf(dir) === 0 && /\.md$/i.test(a.path));
+            const sumF = arts.find(a => !a.dir && a.path.indexOf(dir) === 0
+                && /(stage07_thermal_summary\.json|\.md)$/i.test(a.path));
             const pngF = arts.filter(a => !a.dir && a.path.indexOf(dir) === 0 && /\.png$/i.test(a.path)).slice(0, 4);
             if (sumF) artifactData(tid, sumF.path).then(d => {
-                if (d && d.content && el.isConnected) {
-                    mdBullets(d.content).forEach(([k, v]) =>
-                        el.appendChild(h('div', { class: 'wb-hint', style: 'margin:2px 0' }, k + ':' + v)));
-                    mdTables(d.content).slice(0, 2).forEach(tb => {
-                        const t = h('table', { class: 'wb-table' }, h('tr', null, tb.headers.map(x => h('th', null, x))));
-                        tb.rows.slice(0, 20).forEach(r0 => t.appendChild(h('tr', null, r0.map(x => h('td', null, x)))));
-                        el.appendChild(t);
-                    });
-                }
+                if (d && el.isConnected) appendSummary(el, d, 2);
             });
             if (pngF.length) {
                 const row = h('div', { style: 'display:flex;gap:12px;flex-wrap:wrap;margin-top:10px' });
