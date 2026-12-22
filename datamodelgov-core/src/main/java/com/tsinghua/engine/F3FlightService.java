@@ -2207,8 +2207,56 @@ public class F3FlightService {
         File c2 = new File("datamodelgov-server/target/classes/" + r06ProgramsBase() + "/m_program_adaptive_tune");
         if (new File(c1, "Start_FlightModelAdapt_14_SteadyTask.m").isFile()) return c1;
         if (new File(c2, "Start_FlightModelAdapt_14_SteadyTask.m").isFile()) return c2;
+        // 重新部署覆盖 project/ 后项目内程序树丢失:从运行 jar 解压预置程序树
+        // (与试车台 ensureProgramSource / AFO ensureAfoSource 同机制),项目自包含后不再依赖探测
+        java.nio.file.Path jar = classpathProgramJar();
+        if (jar != null && user != null) {
+            log.info("从jar解压 F3 飞参程序树: {} -> {}", jar, user);
+            Files.createDirectories(user.toPath());
+            String base = r06ProgramsBase();
+            String[] prefixes = {
+                    "BOOT-INF/classes/" + base + "/m_program_adaptive_tune/",
+                    base + "/m_program_adaptive_tune/"
+            };
+            int n = 0;
+            try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(jar.toFile())) {
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zf.entries();
+                while (en.hasMoreElements()) {
+                    java.util.zip.ZipEntry e = en.nextElement();
+                    if (e.isDirectory()) continue;
+                    String rel = null;
+                    for (String prefix : prefixes) {
+                        if (e.getName().startsWith(prefix)) { rel = e.getName().substring(prefix.length()); break; }
+                    }
+                    if (rel == null || rel.isEmpty()) continue;
+                    File out = new File(user, rel);
+                    Files.createDirectories(out.getParentFile().toPath());
+                    Files.copy(zf.getInputStream(e), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    n++;
+                }
+            }
+            if (new File(user, "Start_FlightModelAdapt_14_SteadyTask.m").isFile()) {
+                applyF3ProgramPatches(user);
+                log.info("F3 飞参程序树解压完成({}个文件): {}", n, user);
+                return user;
+            }
+            log.warn("jar 内未找到 F3 飞参程序(解压 {} 个文件)", n);
+        }
         throw new IOException("未找到F3飞参程序(项目工作目录与classpath均无);"
                 + "请在项目工作目录 program/m_program_adaptive_tune 下放置程序");
+    }
+
+    /** 部署包运行 jar 定位(部署根 3 层内以 datamodelgov-server 开头的 jar;与试车台/AFO 同口径)。 */
+    private java.nio.file.Path classpathProgramJar() {
+        try (java.util.stream.Stream<java.nio.file.Path> roots =
+                     java.nio.file.Files.walk(java.nio.file.Paths.get("").toAbsolutePath(), 3)) {
+            return roots.filter(pp -> pp.getFileName() != null
+                            && pp.getFileName().toString().endsWith(".jar")
+                            && pp.getFileName().toString().startsWith("datamodelgov-server"))
+                    .findFirst().orElse(null);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static final String R06_IN_CLASSPATH = "matlab/delivery/programs";
