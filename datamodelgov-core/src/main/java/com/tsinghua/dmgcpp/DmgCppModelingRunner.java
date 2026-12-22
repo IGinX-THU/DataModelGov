@@ -129,6 +129,18 @@ public final class DmgCppModelingRunner implements ModelingTaskRunner {
                 }
             }
         }
+        // F3 自演化 UQ 适配器(dmg_evolution_task)把业务参数包在 uqConfig 里——MATLAB 侧读
+        // c.uqConfig,C++ 侧只认顶层字段;不展开会导致 outputRoot/sourceWorkbook/method 全部
+        // 丢失,C++ f3_uq 把交付 Excel 写到 worker 工作目录而非 evolution-uq-<runId>/,
+        // UQ 记录标记 COMPLETED 却永远找不到交付(明细读取报"未找到UQ交付Excel")。
+        Object uqCfg = out.get("uqConfig");
+        if (uqCfg instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) uqCfg).entrySet()) {
+                if (e.getKey() instanceof String && !out.containsKey(e.getKey())) {
+                    out.put((String) e.getKey(), e.getValue());
+                }
+            }
+        }
         Object root = out.get("root");
         if (root instanceof Map) {
             String workbook = firstString(((Map<?, ?>) root).get("workbook"));

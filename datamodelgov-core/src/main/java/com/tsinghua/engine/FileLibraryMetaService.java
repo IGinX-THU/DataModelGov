@@ -106,6 +106,21 @@ public class FileLibraryMetaService {
         return countPage(category, name, null);
     }
 
+    /** 按关联对象id(refId)查文件库条目:模型交付Excel恢复用。
+     *  不加 owner 过滤——文件属共享项目资产,协作者恢复时登记人未必在线。 */
+    public List<FileLibraryEntity> queryByRefId(String refId) {
+        List<FileLibraryEntity> out = new java.util.ArrayList<>();
+        if (refId == null || refId.trim().isEmpty()) return out;
+        try {
+            String sql = "SELECT * FROM " + META_PREFIX
+                    + " WHERE refId = '" + refId.replace("'", "''") + "';";
+            out.addAll(executeList(sql.toString()));
+        } catch (Exception e) {
+            log.warn("按refId查询文件库失败: {}", refId, e);
+        }
+        return out;
+    }
+
     public long countPage(String category, String name, String kind) {
         try {
             StringBuilder sql = new StringBuilder("SELECT COUNT(1) FROM " + META_PREFIX + " WHERE 1=1");

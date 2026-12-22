@@ -369,12 +369,18 @@
                 } catch (e) { toast('配置保存失败:' + e.message, 'error'); }
             });
 
+            // 顶部两列:建模类型 / 上游模型(与下方文件行同宽对齐)
             wrap.appendChild(WB().h('div', { class: 'wb-form-grid', style: 'grid-template-columns:1fr 1fr;max-width:1180px' },
                 WB().h('div', { class: 'wb-field' }, WB().h('label', null, '建模类型(本任务固定)'),
                     WB().h('input', { readonly: '', value: '新增试车稳态更新 / 2.7' })),
                 WB().h('div', { class: 'wb-field' }, WB().h('label', null, '上游模型(需路径一致)'),
-                    WB().h('input', { readonly: '', value: fileName(t.upstreamModelFile) || '—' })),
-                fileGrid,
+                    WB().h('input', { readonly: '', value: fileName(t.upstreamModelFile) || '—' }))));
+            // 文件四行两列(独立块):此前 fileGrid 被当作外层 grid 的一个 item,只占半列宽,
+            // 内部再套 1fr 1fr 把每个输入框压成约四分之一宽——与"上游模型"框完全不对齐。
+            fileGrid.style.marginBottom = '10px';
+            wrap.appendChild(fileGrid);
+            // 调度更新方法 + 小幅变化段(独占整行)
+            wrap.appendChild(WB().h('div', { class: 'wb-form-grid', style: 'grid-template-columns:1fr 1fr;max-width:1180px' },
                 WB().h('div', { class: 'wb-field', style: 'grid-column:1/-1' }, WB().h('label', null, '调度更新方法(创建时确定)'),
                     WB().h('div', { style: 'display:flex;align-items:center;gap:14px;flex-wrap:wrap' },
                         WB().h('input', { readonly: '', value: '方法' + (t.updateMethod || 'II'), style: 'max-width:200px' }),

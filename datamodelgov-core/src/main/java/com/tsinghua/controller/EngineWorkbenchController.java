@@ -727,6 +727,10 @@ public class EngineWorkbenchController {
                 FileLibraryEntity e = fileLibraryMetaService.queryById(libId);
                 if (e == null || e.getPath() == null || !"model".equals(e.getCategory())) return null;
                 File f = new File(e.getPath());
+                if (!f.isFile() && fileBackupService != null) {
+                    // 重新部署覆盖 project/ 后文件库副本同样丢失:从 IginX 分块备份恢复
+                    try { f = fileBackupService.resolve(e); } catch (Exception ignore) { }
+                }
                 if (!f.isFile()) return null;
                 EngineModels.ModelAsset m = new EngineModels.ModelAsset();
                 m.setId(modelId);
@@ -798,9 +802,10 @@ public class EngineWorkbenchController {
                     return Result.error("请选择上游TC27组合稳态模型");
                 }
                 EngineModels.ModelAsset parent = resolveParentModelAsset(pid, String.valueOf(upId));
+                if (parent != null) ensureModelDeliveryFile(pid, parent);
                 if (parent == null || parent.getDeliveryWorkbookFile() == null
                         || !new File(parent.getDeliveryWorkbookFile()).isFile()) {
-                    return Result.error("上游模型缺少交付Excel,不能作为TC27瞬态更新基础");
+                    return Result.error("上游模型缺少交付Excel,不能作为TC27瞬态更新基础(已尝试从IginX备份恢复,失败;详情见服务端日志)");
                 }
                 if (!"瞬态时刻方程".equals(parent.getRoute())) {
                     return Result.error("计算路径与上游父模型不一致:TC27瞬态更新的父模型须为「瞬态时刻方程」路线");
@@ -831,9 +836,10 @@ public class EngineWorkbenchController {
                     return Result.error("请选择上游TC24父模型");
                 }
                 EngineModels.ModelAsset parent = resolveParentModelAsset(pid, upstreamModelId);
+                if (parent != null) ensureModelDeliveryFile(pid, parent);
                 if (parent == null || parent.getDeliveryWorkbookFile() == null
                         || !new File(parent.getDeliveryWorkbookFile()).isFile()) {
-                    return Result.error("上游父模型缺少交付Excel,不能作为TC27更新基础");
+                    return Result.error("上游父模型缺少交付Excel,不能作为TC27更新基础(已尝试从IginX备份恢复,失败;详情见服务端日志)");
                 }
                 // 计算路径必须与上游父模型一致(Excel manifest 会硬校验,提前到创建时拦截)
                 String parentRoute = "稳态方程".equals(parent.getRoute()) ? "steady"
@@ -2652,6 +2658,31 @@ public class EngineWorkbenchController {
         }
     }
 
+    /** 模型交付Excel缺失时按文件库索引(model类,refId=模型id)从 IginX 分块备份恢复到文件库副本路径,
+     *  并回写 ModelAsset.deliveryWorkbookFile(与 IginX 模型清单行 archiveJson 同步)。
+     *  登记模型时交付文件已由 registerModelDeliveryToLibrary+FileBackupService 分块备份进 IginX;
+     *  重新部署覆盖 project/ 后据此还原——"写入iginx时备份,缺失时从iginx下载"闭环。 */
+    private File ensureModelDeliveryFile(String pid, EngineModels.ModelAsset m) {
+        File f = m.getDeliveryWorkbookFile() == null ? null : new File(m.getDeliveryWorkbookFile());
+        if (f != null && f.isFile()) return f;
+        if (fileBackupService == null || m.getId() == null) return f;
+        for (FileLibraryEntity e : fileLibraryMetaService.queryByRefId(m.getId())) {
+            if (e.getPath() == null || !"model".equals(e.getCategory())) continue;
+            try {
+                File restored = fileBackupService.resolve(e);
+                if (restored != null && restored.isFile()) {
+                    m.setDeliveryWorkbookFile(restored.getAbsolutePath());
+                    store.saveModel(m); // 回写路径,并同步 IginX 模型清单行
+                    log.info("模型交付Excel已从IginX备份恢复并回写: model={} -> {}", m.getId(), restored);
+                    return restored;
+                }
+            } catch (Exception be) {
+                log.warn("模型交付Excel从IginX恢复失败: model={} entry={}", m.getId(), e.getName(), be);
+            }
+        }
+        return f;
+    }
+
     @ApiOperation("把任务结果保存为模型成果")
     @PostMapping("/projects/{pid}/tasks/{tid}/save-model")
     @RequirePermission(Permission.CREATE)
@@ -2820,8 +2851,11 @@ public class EngineWorkbenchController {
             // 关系表 archiveJson 已是模型成果全文:直接由字段还原,不再回读 models/*.json;
             // 旧部署尚无归档行时才回退文件,保证升级平滑。
             List<EngineModels.ModelAsset> fromArchive = modelRecordService.listModelsFromArchive(pid);
-            if (!fromArchive.isEmpty()) return Result.success(fromArchive);
-            return Result.success(store.listModels(pid));
+            List<EngineModels.ModelAsset> models = fromArchive.isEmpty() ? store.listModels(pid) : fromArchive;
+            // 交付Excel缺失(重新部署覆盖project/)时按文件库IginX分块备份恢复并回写路径,
+            // 使模型成果列表/预测下拉/下载一次可用;"写入iginx时备份,缺失时从iginx下载"
+            for (EngineModels.ModelAsset m : models) ensureModelDeliveryFile(pid, m);
+            return Result.success(models);
         } catch (IOException e) {
             return Result.error("读取模型成果失败: " + e.getMessage());
         }
@@ -2842,6 +2876,12 @@ public class EngineWorkbenchController {
         for (EngineModels.ModelAsset it : store.listModels(pid)) {
             if (mid.equals(it.getId())) { m = it; break; }
         }
+        if (m == null) {
+            for (EngineModels.ModelAsset it : modelRecordService.listModelsFromArchive(pid)) {
+                if (mid.equals(it.getId())) { m = it; break; }
+            }
+        }
+        if (m != null) ensureModelDeliveryFile(pid, m); // 本地缺失先从IginX备份恢复
         File f = m == null || m.getDeliveryWorkbookFile() == null ? null : new File(m.getDeliveryWorkbookFile());
         if (f == null || !f.exists()) {
             resp.sendError(javax.servlet.http.HttpServletResponse.SC_NOT_FOUND, "交付文件不存在");

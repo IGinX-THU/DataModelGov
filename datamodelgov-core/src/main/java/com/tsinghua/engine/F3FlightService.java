@@ -945,6 +945,8 @@ public class F3FlightService {
                 uq.put("resultDirectory", runDir);
                 uq.put("sortieId", task.getF3SortieId() == null ? "SORTIE-01" : task.getF3SortieId());
                 uq.put("uqId", task.getUqRunId());
+                // C++ f3_uq 读 runTag(非 uqId);缺省时会自造 runTag,回填与溯源都对不上
+                uq.put("runTag", task.getUqRunId());
                 uq.put("method", m);
                 uq.put("sourceStage", task.getParentSource() == null ? "2p4" : task.getParentSource());
                 uq.put("sourceWorkbook", sourceWorkbook.replace('\\', '/'));

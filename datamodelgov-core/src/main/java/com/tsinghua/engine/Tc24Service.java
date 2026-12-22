@@ -1606,7 +1606,28 @@ public class Tc24Service {
         }
         // TC24 固定目录(不存在时不再 Files.walk 抛 NoSuchFileException)
         File uqOut = new File(dir, "uq-output");
-        return uqOut.isDirectory() ? findUqDeliveryExcel(uqOut, record.getRunId()) : null;
+        if (uqOut.isDirectory()) {
+            File hit = findUqDeliveryExcel(uqOut, record.getRunId());
+            if (hit != null) return hit;
+        }
+        // 最后兜底:按 UQ 交付文件名特征在任务目录内深扫——历史记录因 uqConfig 未展开,
+        // C++ f3_uq 曾把交付写到适配器目录等非标准位置;限定 uq/posterior 交付名避免误命中训练数据
+        if (dir.isDirectory()) {
+            try (Stream<Path> walk = Files.walk(dir.toPath(), 5)) {
+                File hit = walk.map(Path::toFile)
+                        .filter(f -> {
+                            String n = f.getName().toLowerCase();
+                            return f.isFile() && n.endsWith(".xlsx")
+                                    && (n.contains("uq") || n.startsWith("posterior_"));
+                        })
+                        .max(Comparator.comparingLong(File::lastModified))
+                        .orElse(null);
+                if (hit != null) return hit;
+            } catch (IOException e) {
+                log.warn("UQ交付深扫失败: {}", dir, e);
+            }
+        }
+        return null;
     }
 
     /** 把 UQ 记录 id 追加到模型成果的 uqRecordIds(去重)。 */
