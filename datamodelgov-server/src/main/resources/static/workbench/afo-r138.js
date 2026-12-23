@@ -401,10 +401,13 @@
         const canCmdPhysics = () => ['RUNNING', 'PAUSED'].includes(uiState());
         /** 暂停/继续族状态:这些迁移只做就地补丁,不重建主面板/图表。 */
         const isPauseUi = u => ['RUNNING', 'PAUSE_REQ', 'PAUSED', 'RESUME_REQ'].includes(u);
-        /** 运行中但还没收到任何样本:sim() 正在编译/初始化模型,不是"计算中"。 */
+        /** 运行中但还没收到任何样本:sim() 正在编译/初始化模型,不是"计算中"。
+         *  C++ 模式下进度/样本序号先于首帧时间到达时也视作已进入计算,避免误报编译中。 */
         const isCompiling = () => uiState() === 'RUNNING' && !(
             (S.liveBuf && S.liveBuf.time && S.liveBuf.time.length > 0)
-            || (((S.live || {}).currentSimulationTime || 0) > 0));
+            || (((S.live || {}).currentSimulationTime || 0) > 0)
+            || (((S.live || {}).progress || 0) > 0)
+            || (((S.live || {}).publishedSeq || 0) > 0));
         const isResultMode = () => !!S.result && ['ENDED', 'READONLY', 'FAILED', 'SAVE_FAILED'].includes(uiState());
         const fmtT = t => (t == null || isNaN(t)) ? '—' : Number(t).toFixed(3) + ' s';
         function loadMode() {
@@ -2201,8 +2204,9 @@
             const chartTab = (S.tab === 'main' || sysOfTab[S.tab]);
             const compiling = chartTab && isCompiling() && !S.readonlyRunId;
             if (compiling && body.dataset.compile === '1' && body.dataset.compileTab === S.tab) return;
-            delete body.dataset.compile;
-            delete body.dataset.compileTab;
+            // 遮罩挂在 midHost(与 body 并列),body.innerHTML 清空不会带走它:
+            // 凡编译态结束/页签重建,先无条件摘除旧遮罩,否则运行栏已是"计算中"而遮罩仍显示"模型编译初始化中"
+            clearCompileOverlay();
             body.innerHTML = '';
             refreshAcc();
             if (S.tab === 'main') paintMain();
@@ -2217,12 +2221,16 @@
                 midHost.appendChild(compileOverlay());
             }
         }
-        /** 编译期结束(首帧样本到达):只摘 loading 遮罩并刷新运行栏/曲线,图表实例保持,不整页重建。 */
-        function exitCompileOverlay() {
+        /** 清掉 midHost 上的编译遮罩与标记(纯 DOM 清理,不触发重绘)。 */
+        function clearCompileOverlay() {
             delete body.dataset.compile;
             delete body.dataset.compileTab;
             const ov = midHost.querySelector('.afo-compile-overlay');
             if (ov) ov.remove();
+        }
+        /** 编译期结束(首帧样本到达):只摘 loading 遮罩并刷新运行栏/曲线,图表实例保持,不整页重建。 */
+        function exitCompileOverlay() {
+            clearCompileOverlay();
             paintBar();
         }
         function paintBar() {
@@ -2561,6 +2569,7 @@
                 const resp = await api('/status');
                 const d = resp && (resp.success || resp.code === 200) && resp.data ? resp.data : {};
                 const prev = uiState();
+                const wasCompiling = isCompiling();
                 S.phase = d.phase || 'IDLE';
                 S.message = d.message || '';
                 S.live = d.live || null;
@@ -2586,6 +2595,8 @@
                 }
                 if (S.catalog && !S.es && S.streamMode !== 'pull') startLiveChannel();
                 if ((S.phase === 'ENDED' || S.phase === 'FAILED') && !S.result) ensureSessionResult();
+                // 仅靠 /status 轮询发现已进入计算(无 live 帧)时也要摘编译遮罩
+                if (wasCompiling && !isCompiling() && body.dataset.compile === '1') exitCompileOverlay();
                 const now = uiState();
                 if (now !== prev) {
                     // 暂停/继续族迁移:只做就地补丁,避免"命令回执 + 状态轮询"各重建一次造成双闪
@@ -2653,7 +2664,7 @@
                 if (isPauseUi(prevUi) && isPauseUi(next)) schedulePatchRunningUi();
                 else renderAll(); // 按钮态迁移(准备完成/结束等)
             }
-            else if (wasCompiling && added > 0 && !isCompiling()) exitCompileOverlay(); // 编译期结束:只摘遮罩+刷新,不整页重建
+            else if (wasCompiling && !isCompiling()) exitCompileOverlay(); // 编译期结束:只摘遮罩+刷新,不整页重建
             else if (runningLike()) {
                 // SSE稳态运行:进度/仿真时间随数据轻量刷新(图表由refreshRuntimeCharts负责),400ms节流
                 const now = Date.now();
