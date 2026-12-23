@@ -38,6 +38,7 @@ build/
 .screenshots
 .tmp-r138-media
 backups/
+dev/
 program/
 logs/
 job/
