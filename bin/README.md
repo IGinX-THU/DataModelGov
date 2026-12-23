@@ -116,7 +116,7 @@ storageEngineList=127.0.0.1#6668#filesystem#dir=./data/iginx#iginx_port=8080#has
 ### 启动失败
 1. 确认已正确解压部署包
 2. 检查 `app/data-model-gov-1.0.0.jar` 文件是否存在
-3. 检查Java环境（如果未使用内嵌JRE）
+3. 检查Java环境（如果未使用内嵌完整JDK）
 4. 查看控制台错误信息
 
 ### 配置不生效

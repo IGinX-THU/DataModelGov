@@ -1,8 +1,6 @@
 #!/bin/bash
 
 # Data Model Governance - Linux/macOS Startup Script
-# export JAVA_HOME=/data/usershare/opt/data-model-gov-1.0.0/jdk-linux
-# export PATH=$JAVA_HOME/bin:$PATH
 # For manually extracted deployment package
 
 echo "=========================================="
@@ -41,9 +39,10 @@ fi
 echo "Found application JAR: $APP_JAR"
 
 # Check Java environment - prioritize Linux JDK
-# ZIP 部署不保留执行位：JDK 二进制统一兜底 chmod 后再探测
+# ZIP 部署不保留执行位：JDK 可执行脚本与原生库统一兜底 chmod 后再探测
 if [ -d "jdk-linux" ]; then
-    find jdk-linux -type f -exec chmod +x {} + 2>/dev/null || true
+    find jdk-linux/bin -type f -exec chmod +x {} + 2>/dev/null || true
+    find jdk-linux/jre/lib -name "*.so" -exec chmod +x {} + 2>/dev/null || true
 fi
 if [ -x "jdk-linux/bin/java" ]; then
     echo "Testing embedded Linux JDK..."

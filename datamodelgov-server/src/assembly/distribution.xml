@@ -34,13 +34,13 @@
             </includes>
         </fileSet>
 
-        <!-- Windows JRE运行环境：预置目录，打包时不再从本机 JAVA_HOME/PATH 拷贝 -->
+        <!-- Windows 完整 JDK 运行环境：预置目录，打包时不再从本机 JAVA_HOME/PATH 拷贝 -->
         <fileSet>
             <directory>src/main/jdk/jdk-windows</directory>
             <outputDirectory>jdk-windows</outputDirectory>
         </fileSet>
 
-        <!-- Linux JRE运行环境：预置目录（Temurin 8u514，glibc 2.17 基线） -->
+        <!-- Linux 完整 JDK 运行环境：预置目录（Temurin 8u514，glibc 2.17 基线，含 jps/javac/tools.jar） -->
         <fileSet>
             <directory>src/main/jdk/jdk-linux</directory>
             <outputDirectory>jdk-linux</outputDirectory>

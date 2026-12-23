@@ -127,9 +127,10 @@
                 </configuration>
             </plugin>
 
-            <!-- 预置双平台 JRE 校验：jdk-windows / jdk-linux 已提前解压到 src/main/jdk/，
+            <!-- 预置双平台完整 JDK 校验：jdk-windows / jdk-linux 已提前解压到 src/main/jdk/，
                  assembly 直接打包这两个目录；构建不再依赖本机 JAVA_HOME/PATH 拷贝或解压。
-                 这里只做完整性校验，缺文件时立即失败，避免打出不含 JRE 的发行包。
+                 这里只做完整性校验（含 jps/javac/tools.jar，确保不是精简 JRE），
+                 缺文件时立即失败，避免打出不含完整 JDK 的发行包。
                  同时准备内置交付程序树(matlab/delivery/programs)：源码树该目录被 .gitignore 忽略，
                  每次打包从 program/Delivery_V1_20261102_R065/程序/programs 整树复制到
                  target/classes，确保 jar 内含 C_runtime / m_program_adaptive_tune / AFO_V_2，
@@ -140,18 +141,26 @@
                 <version>3.1.0</version>
                 <executions>
                     <execution>
-                        <id>verify-prebuilt-jre</id>
+                        <id>verify-prebuilt-jdk</id>
                         <phase>validate</phase>
                         <goals>
                             <goal>run</goal>
                         </goals>
                         <configuration>
                             <target>
-                                <available file="${project.basedir}/src/main/jdk/jdk-windows/bin/java.exe" property="jre.windows.ok"/>
-                                <fail unless="jre.windows.ok" message="缺少预置 Windows JRE: src/main/jdk/jdk-windows/bin/java.exe"/>
-                                <available file="${project.basedir}/src/main/jdk/jdk-linux/bin/java" property="jre.linux.ok"/>
-                                <fail unless="jre.linux.ok" message="缺少预置 Linux JRE: src/main/jdk/jdk-linux/bin/java"/>
-                                <echo message="Prebuilt JREs verified: jdk-windows + jdk-linux (Temurin 8u514)"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-windows/bin/javac.exe" property="jdk.windows.ok"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-windows/bin/jps.exe" property="jdk.windows.jps.ok"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-windows/lib/tools.jar" property="jdk.windows.tools.ok"/>
+                                <fail unless="jdk.windows.ok" message="缺少预置 Windows 完整 JDK: src/main/jdk/jdk-windows/bin/javac.exe"/>
+                                <fail unless="jdk.windows.jps.ok" message="预置 Windows JDK 缺少 jps.exe，IGinX 停止脚本无法使用"/>
+                                <fail unless="jdk.windows.tools.ok" message="预置 Windows JDK 缺少 lib/tools.jar"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-linux/bin/javac" property="jdk.linux.ok"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-linux/bin/jps" property="jdk.linux.jps.ok"/>
+                                <available file="${project.basedir}/src/main/jdk/jdk-linux/lib/tools.jar" property="jdk.linux.tools.ok"/>
+                                <fail unless="jdk.linux.ok" message="缺少预置 Linux 完整 JDK: src/main/jdk/jdk-linux/bin/javac"/>
+                                <fail unless="jdk.linux.jps.ok" message="预置 Linux JDK 缺少 bin/jps，IGinX 停止脚本无法使用"/>
+                                <fail unless="jdk.linux.tools.ok" message="预置 Linux JDK 缺少 lib/tools.jar"/>
+                                <echo message="Prebuilt full JDKs verified: jdk-windows + jdk-linux (Temurin 8u514, incl. jps/javac/tools.jar)"/>
                             </target>
                         </configuration>
                     </execution>

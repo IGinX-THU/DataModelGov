@@ -42,7 +42,9 @@ if exist "jdk-windows\bin\java.exe" (
         set JAVA_CMD=java
     ) else (
         echo Using embedded Windows JDK
-        set JAVA_CMD=jdk-windows\bin\java.exe
+        set "JAVA_CMD=jdk-windows\bin\java.exe"
+        set "JAVA_HOME=%CD%\jdk-windows"
+        set "PATH=%CD%\jdk-windows\bin;%PATH%"
     )
 ) else (
     echo NOTE: No Windows JDK found, using system Java
