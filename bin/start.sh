@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Data Model Governance - Linux/macOS Startup Script
-# export JAVA_HOME=/data/usershare/opt/jdk1.8.0_481
+# export JAVA_HOME=/data/usershare/opt/data-model-gov-1.0.0/jdk-linux
 # export PATH=$JAVA_HOME/bin:$PATH
 # For manually extracted deployment package
 
@@ -118,7 +118,6 @@ if [ $? -eq 0 ]; then
     echo "Application PID: $APP_PID"
     echo "Access application at: http://localhost:8080"
     echo "Log file: logs/application.log"
-    echo "To stop application, run: kill $APP_PID"
 else
     echo ""
     echo "ERROR: Application failed to start"
