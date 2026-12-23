@@ -5,8 +5,9 @@
 window.AppConfig = {
     // API基础配置
     api: {
-        baseURL: 'http://localhost:8080', // 可配置的API域名
-        //baseURL: 'http://124.65.131.2:18080',
+        // 同源自适应：取浏览器地址栏的协议+主机+端口，本机/内网IP/公网端口映射均自动匹配，
+        // 避免写死 localhost 导致其他电脑访问时 API 打到访问者本机
+        baseURL: window.location.origin,
         // 前端请求超时时间（毫秒），建议略小于后端超时时间
         timeout: 55000,
         headers: {
